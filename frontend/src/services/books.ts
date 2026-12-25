@@ -1,0 +1,220 @@
+import { getApiBaseUrl } from './health'
+
+export interface Book {
+  id: string
+  title: string
+  author: string | null
+  original_filename: string
+  cover_url: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ReadingProgress {
+  book_id: string
+  has_progress: boolean
+  cfi: string | null
+  chapter_href: string | null
+  progress_percent: number
+  updated_at: string | null
+}
+
+export interface ReadingProgressUpdate {
+  cfi: string
+  chapter_href: string | null
+  progress_percent: number
+}
+
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+async function readErrorMessage(response: Response, fallback: string): Promise<string> {
+  try {
+    const body: unknown = await response.json()
+    if (
+      typeof body === 'object' &&
+      body !== null &&
+      'detail' in body &&
+      typeof (body as { detail: unknown }).detail === 'string'
+    ) {
+      return (body as { detail: string }).detail
+    }
+  } catch {
+    // Fall back to generic message when body is not JSON.
+  }
+  return fallback
+}
+
+export function getBookCoverUrl(book: Book): string | null {
+  if (!book.cover_url) {
+    return null
+  }
+  if (/^https?:\/\//i.test(book.cover_url)) {
+    return book.cover_url
+  }
+  const normalizedPath = book.cover_url.startsWith('/')
+    ? book.cover_url
+    : `/${book.cover_url}`
+  return `${getApiBaseUrl()}${normalizedPath}`
+}
+
+export function getBookFileUrl(bookId: string): string {
+  return `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/file`
+}
+
+export async function fetchBooks(signal?: AbortSignal): Promise<Book[]> {
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/books`, {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+    },
+    signal,
+  })
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to load library (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  const data: unknown = await response.json()
+  if (!Array.isArray(data)) {
+    throw new Error('Received an unexpected library response format.')
+  }
+
+  return data as Book[]
+}
+
+export async function fetchBook(
+  bookId: string,
+  signal?: AbortSignal,
+): Promise<Book> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}`,
+    {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+      },
+      signal,
+    },
+  )
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      response.status === 404
+        ? 'Book not found.'
+        : `Failed to load book (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  return (await response.json()) as Book
+}
+
+export async function fetchBookFile(
+  bookId: string,
+  signal?: AbortSignal,
+): Promise<ArrayBuffer> {
+  const response = await fetch(getBookFileUrl(bookId), {
+    method: 'GET',
+    signal,
+  })
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      response.status === 404
+        ? 'Book file not found.'
+        : `Failed to download book file (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  return response.arrayBuffer()
+}
+
+export async function uploadBook(file: File): Promise<Book> {
+  const formData = new FormData()
+  formData.append('file', file)
+
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/books`, {
+    method: 'POST',
+    body: formData,
+  })
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Upload failed (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  return (await response.json()) as Book
+}
+
+export async function fetchReadingProgress(
+  bookId: string,
+  signal?: AbortSignal,
+): Promise<ReadingProgress> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/progress`,
+    {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+      },
+      signal,
+    },
+  )
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to load reading progress (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  return (await response.json()) as ReadingProgress
+}
+
+export async function saveReadingProgress(
+  bookId: string,
+  payload: ReadingProgressUpdate,
+  keepalive = false,
+): Promise<ReadingProgress> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/progress`,
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+      keepalive,
+    },
+  )
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to save reading progress (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  return (await response.json()) as ReadingProgress
+}
