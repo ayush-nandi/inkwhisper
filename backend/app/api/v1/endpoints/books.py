@@ -14,10 +14,17 @@ from app.models.book import Book
 from app.models.reading_progress import ReadingProgress
 from app.schemas.book import BookResponse
 from app.schemas.reading_progress import ReadingProgressResponse, ReadingProgressUpdate
+from app.schemas.recap import RecapResponse
 from app.services.epub import (
     InvalidEpubError,
     parse_and_validate_epub,
     sanitize_original_filename,
+)
+from app.services.epub_text import CfiResolutionError, extract_text_up_to_cfi
+from app.services.sarvam import (
+    SarvamClient,
+    SarvamServiceError,
+    get_sarvam_client,
 )
 from app.services.storage import (
     cleanup_stored_files,
@@ -281,3 +288,85 @@ def upsert_reading_progress(
         ) from exc
 
     return ReadingProgressResponse.from_model(progress)
+
+
+@router.post("/{book_id}/recap", response_model=RecapResponse)
+def create_book_recap(
+    book_id: UUID,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    sarvam_client: SarvamClient = Depends(get_sarvam_client),
+) -> RecapResponse:
+    """Generate a spoiler-free recap strictly up to the book's saved CFI."""
+    book = db.get(Book, book_id)
+    if book is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book not found.",
+        )
+
+    statement = select(ReadingProgress).where(ReadingProgress.book_id == book_id)
+    progress = db.scalar(statement)
+    if progress is None or not progress.cfi.strip():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No saved reading progress found for this book.",
+        )
+
+    try:
+        epub_file = resolve_storage_path(book.stored_file_path, settings)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book file not found.",
+        ) from exc
+
+    if not epub_file.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book file not found.",
+        )
+
+    try:
+        epub_bytes = epub_file.read_bytes()
+    except OSError as exc:
+        logger.exception("Failed to read stored EPUB for recap")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to read stored book file.",
+        ) from exc
+
+    try:
+        extracted = extract_text_up_to_cfi(epub_bytes, progress.cfi)
+    except CfiResolutionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Could not resolve saved reading location: {exc.message}",
+        ) from exc
+
+    if not extracted.text.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="No readable story text found before your saved reading position.",
+        )
+
+    try:
+        result = sarvam_client.generate_recap(
+            text=extracted.text,
+            title=book.title,
+            author=book.author,
+        )
+    except SarvamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    return RecapResponse(
+        book_id=book.id,
+        title=book.title,
+        recap=result.recap,
+        cfi=extracted.cfi,
+        chapter_href=extracted.chapter_href,
+        progress_percent=progress.progress_percent,
+        chunk_count=result.chunk_count,
+        characters_processed=extracted.characters_extracted,
+        generated_at=datetime.now(timezone.utc),
+    )

@@ -10,14 +10,22 @@ import {
   fetchBook,
   fetchBookFile,
   fetchReadingProgress,
+  generateRecap,
   saveReadingProgress,
   type Book,
   type ReadingProgressUpdate,
+  type RecapResponse,
 } from '../services/books'
 import './ReaderPage.css'
 
 type ReaderTheme = 'light' | 'dark'
 type SaveState = 'idle' | 'saving' | 'saved' | 'error'
+type RecapState =
+  | { status: 'idle' }
+  | { status: 'saving_location' }
+  | { status: 'generating' }
+  | { status: 'ready'; data: RecapResponse }
+  | { status: 'error'; message: string }
 
 interface LoadedBookData {
   book: Book
@@ -182,6 +190,9 @@ export function ReaderPage() {
   const [saveState, setSaveState] = useState<SaveState>('idle')
   const [isReadyToRead, setIsReadyToRead] = useState(false)
   const [renderError, setRenderError] = useState<string | null>(null)
+  const [recapOpen, setRecapOpen] = useState(false)
+  const [recapState, setRecapState] = useState<RecapState>({ status: 'idle' })
+  const recapAbortRef = useRef<AbortController | null>(null)
 
   const themeRef = useRef<ReaderTheme>(theme)
   const fontSizeRef = useRef<number>(fontSize)
@@ -503,13 +514,25 @@ export function ReaderPage() {
       } else if (event.key === 'ArrowRight') {
         event.preventDefault()
         void renditionRef.current.next()
-      } else if (event.key === 'Escape' && tocOpen) {
-        setTocOpen(false)
+      } else if (event.key === 'Escape') {
+        if (recapOpen) {
+          recapAbortRef.current?.abort()
+          recapAbortRef.current = null
+          setRecapOpen(false)
+        } else if (tocOpen) {
+          setTocOpen(false)
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [loadState.status, tocOpen])
+  }, [loadState.status, tocOpen, recapOpen])
+
+  useEffect(() => {
+    return () => {
+      recapAbortRef.current?.abort()
+    }
+  }, [])
 
   const handleToggleTheme = () => {
     setTheme((previous) => {
@@ -559,6 +582,100 @@ export function ReaderPage() {
     setLoadState({ status: 'loading' })
     setLoadAttempt((previous) => previous + 1)
   }
+
+  const handleCloseRecap = () => {
+    recapAbortRef.current?.abort()
+    recapAbortRef.current = null
+    setRecapOpen(false)
+  }
+
+  const handleRequestRecap = async () => {
+    if (!bookId) {
+      return
+    }
+    recapAbortRef.current?.abort()
+    const controller = new AbortController()
+    recapAbortRef.current = controller
+
+    setRecapOpen(true)
+
+    const cfi = currentCfiRef.current
+    if (!cfi) {
+      setRecapState({
+        status: 'error',
+        message: 'Reading position is not ready yet. Please open a page first.',
+      })
+      return
+    }
+
+    // Cancel any debounced save and persist the latest position before requesting recap.
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    pendingPayloadRef.current = null
+
+    setRecapState({ status: 'saving_location' })
+    setSaveState('saving')
+
+    try {
+      await saveReadingProgress(bookId, {
+        cfi,
+        chapter_href: currentChapterRef.current,
+        progress_percent: currentPercentRef.current,
+      })
+      if (!mountedRef.current || controller.signal.aborted) {
+        return
+      }
+      setSaveState('saved')
+    } catch (error: unknown) {
+      if (!mountedRef.current || controller.signal.aborted) {
+        return
+      }
+      setSaveState('error')
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Could not save your reading position.'
+      setRecapState({
+        status: 'error',
+        message: `Unable to save your current reading position before recap: ${message}`,
+      })
+      return
+    }
+
+    setRecapState({ status: 'generating' })
+    try {
+      const data = await generateRecap(bookId, controller.signal)
+      if (!mountedRef.current || controller.signal.aborted) {
+        return
+      }
+      setRecapState({ status: 'ready', data })
+    } catch (error: unknown) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        (error instanceof DOMException && error.name === 'AbortError')
+      ) {
+        return
+      }
+      setRecapState({
+        status: 'error',
+        message:
+          error instanceof Error
+            ? error.message
+            : 'Failed to generate recap.',
+      })
+    } finally {
+      if (recapAbortRef.current === controller) {
+        recapAbortRef.current = null
+      }
+    }
+  }
+
+  const isRecapBusy =
+    recapState.status === 'saving_location' ||
+    recapState.status === 'generating'
 
   const currentChapterLabel = findChapterLabel(tocItems, chapterHref)
 
@@ -701,6 +818,15 @@ export function ReaderPage() {
 
           <button
             type="button"
+            className="reader-btn reader-btn-primary"
+            onClick={() => void handleRequestRecap()}
+            disabled={!isReadyToRead || isRecapBusy}
+          >
+            {isRecapBusy ? 'Recapping…' : 'Recap so far'}
+          </button>
+
+          <button
+            type="button"
             className="reader-btn"
             onClick={handleToggleTheme}
             aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`}
@@ -774,6 +900,80 @@ export function ReaderPage() {
             ›
           </button>
         </main>
+
+        {recapOpen && (
+          <aside
+            className="recap-drawer"
+            aria-label="Recap so far"
+            aria-live="polite"
+          >
+            <div className="toc-header">
+              <h2>Recap so far</h2>
+              <button
+                type="button"
+                className="toc-close"
+                onClick={handleCloseRecap}
+                aria-label="Close recap panel"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="recap-content">
+              {recapState.status === 'saving_location' && (
+                <p className="recap-status">
+                  Saving your current reading position…
+                </p>
+              )}
+
+              {recapState.status === 'generating' && (
+                <p className="recap-status">
+                  Generating a spoiler-free recap up to your current page…
+                </p>
+              )}
+
+              {recapState.status === 'error' && (
+                <div className="recap-error" role="alert">
+                  <p>{recapState.message}</p>
+                  <button
+                    type="button"
+                    className="reader-btn reader-btn-primary"
+                    onClick={() => void handleRequestRecap()}
+                    disabled={!isReadyToRead}
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {recapState.status === 'ready' && (
+                <>
+                  <p className="recap-meta">
+                    Covers through{' '}
+                    <strong>
+                      {Math.round(recapState.data.progress_percent)}%
+                    </strong>
+                    {findChapterLabel(tocItems, recapState.data.chapter_href)
+                      ? ` · ${findChapterLabel(tocItems, recapState.data.chapter_href)}`
+                      : ''}
+                    {recapState.data.chunk_count > 1
+                      ? ` · ${recapState.data.chunk_count} sections`
+                      : ''}
+                  </p>
+                  <div className="recap-paragraphs">
+                    {recapState.data.recap
+                      .split(/\n{2,}/)
+                      .map((paragraph) => paragraph.trim())
+                      .filter(Boolean)
+                      .map((paragraph, index) => (
+                        <p key={index}>{paragraph}</p>
+                      ))}
+                  </div>
+                </>
+              )}
+            </div>
+          </aside>
+        )}
       </div>
 
       <footer className="reader-footer">

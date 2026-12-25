@@ -25,6 +25,18 @@ export interface ReadingProgressUpdate {
   progress_percent: number
 }
 
+export interface RecapResponse {
+  book_id: string
+  title: string
+  recap: string
+  cfi: string
+  chapter_href: string
+  progress_percent: number
+  chunk_count: number
+  characters_processed: number
+  generated_at: string
+}
+
 export class ApiError extends Error {
   readonly status: number
 
@@ -217,4 +229,30 @@ export async function saveReadingProgress(
   }
 
   return (await response.json()) as ReadingProgress
+}
+
+export async function generateRecap(
+  bookId: string,
+  signal?: AbortSignal,
+): Promise<RecapResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/recap`,
+    {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+      },
+      signal,
+    },
+  )
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to generate recap (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  return (await response.json()) as RecapResponse
 }
