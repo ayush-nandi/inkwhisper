@@ -36,6 +36,14 @@ class Settings(BaseSettings):
     sarvam_chunk_max_tokens: int = 4096
     recap_chunk_char_limit: int = 12000
     recap_max_chunks: int = 20
+    sarvam_tts_api_url: str = "https://api.sarvam.ai/text-to-speech"
+    sarvam_tts_model: str = "bulbul:v4-flash"
+    sarvam_tts_speaker: str = "shubh_en_audiobook"
+    sarvam_tts_language_code: str = "en-IN"
+    sarvam_tts_output_format: str = "wav"
+    sarvam_tts_timeout_seconds: float = 45.0
+    sarvam_tts_max_chars_per_chunk: int = 2400
+    sarvam_tts_max_chunks: int = 8
 
     @property
     def storage_path(self) -> Path:
@@ -59,11 +67,11 @@ class Settings(BaseSettings):
             raise ValueError("max_epub_size_bytes must be a positive integer")
         return value
 
-    @field_validator("sarvam_timeout_seconds")
+    @field_validator("sarvam_timeout_seconds", "sarvam_tts_timeout_seconds")
     @classmethod
     def validate_sarvam_timeout(cls, value: float) -> float:
         if value <= 0:
-            raise ValueError("sarvam_timeout_seconds must be positive")
+            raise ValueError("Sarvam timeout seconds must be positive")
         return value
 
     @field_validator(
@@ -71,11 +79,22 @@ class Settings(BaseSettings):
         "sarvam_chunk_max_tokens",
         "recap_chunk_char_limit",
         "recap_max_chunks",
+        "sarvam_tts_max_chars_per_chunk",
+        "sarvam_tts_max_chunks",
     )
     @classmethod
     def validate_positive_recap_limits(cls, value: int) -> int:
         if value <= 0:
             raise ValueError("token and recap chunk limits must be positive integers")
+        return value
+
+    @field_validator("sarvam_tts_max_chars_per_chunk")
+    @classmethod
+    def validate_tts_chunk_char_limit(cls, value: int) -> int:
+        if value > 2500:
+            raise ValueError(
+                "sarvam_tts_max_chars_per_chunk must not exceed 2500 (Sarvam REST limit)"
+            )
         return value
 
     @field_validator("cors_origins", mode="before")

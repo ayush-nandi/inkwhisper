@@ -37,6 +37,11 @@ export interface RecapResponse {
   generated_at: string
 }
 
+export interface RecapAudioRequest {
+  text: string
+  cfi: string
+}
+
 export class ApiError extends Error {
   readonly status: number
 
@@ -255,4 +260,43 @@ export async function generateRecap(
   }
 
   return (await response.json()) as RecapResponse
+}
+
+export async function generateRecapAudio(
+  bookId: string,
+  payload: RecapAudioRequest,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/recap/audio`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'audio/wav',
+      },
+      body: JSON.stringify(payload),
+      signal,
+    },
+  )
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to generate voice recap (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  const contentType = response.headers.get('content-type') ?? ''
+  if (!contentType.includes('audio/')) {
+    throw new Error('Server returned an unexpected audio response format.')
+  }
+
+  const blob = await response.blob()
+  if (blob.size === 0) {
+    throw new Error('Received empty audio data for this recap.')
+  }
+
+  return blob
 }

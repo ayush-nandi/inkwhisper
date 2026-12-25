@@ -11,6 +11,7 @@ import {
   fetchBookFile,
   fetchReadingProgress,
   generateRecap,
+  generateRecapAudio,
   saveReadingProgress,
   type Book,
   type ReadingProgressUpdate,
@@ -26,6 +27,11 @@ type RecapState =
   | { status: 'generating' }
   | { status: 'ready'; data: RecapResponse }
   | { status: 'error'; message: string }
+type RecapAudioState =
+  | { status: 'idle' }
+  | { status: 'loading'; recapKey: string }
+  | { status: 'ready'; recapKey: string; objectUrl: string }
+  | { status: 'error'; recapKey: string; message: string }
 
 interface LoadedBookData {
   book: Book
@@ -187,12 +193,32 @@ export function ReaderPage() {
   const [fontSize, setFontSize] = useState<number>(readStoredFontSize)
   const [progressPercent, setProgressPercent] = useState<number>(0)
   const [chapterHref, setChapterHref] = useState<string | null>(null)
+  const [currentCfi, setCurrentCfi] = useState<string | null>(null)
   const [saveState, setSaveState] = useState<SaveState>('idle')
   const [isReadyToRead, setIsReadyToRead] = useState(false)
   const [renderError, setRenderError] = useState<string | null>(null)
   const [recapOpen, setRecapOpen] = useState(false)
   const [recapState, setRecapState] = useState<RecapState>({ status: 'idle' })
+  const [recapAudioState, setRecapAudioState] = useState<RecapAudioState>({
+    status: 'idle',
+  })
   const recapAbortRef = useRef<AbortController | null>(null)
+  const audioAbortRef = useRef<AbortController | null>(null)
+  const audioObjectUrlRef = useRef<string | null>(null)
+  const audioElementRef = useRef<HTMLAudioElement | null>(null)
+  const currentRecapCfiRef = useRef<string | null>(null)
+
+  const invalidateRecapAudio = useCallback(() => {
+    audioAbortRef.current?.abort()
+    audioAbortRef.current = null
+    if (audioObjectUrlRef.current) {
+      URL.revokeObjectURL(audioObjectUrlRef.current)
+      audioObjectUrlRef.current = null
+    }
+    setRecapAudioState((previous) =>
+      previous.status === 'idle' ? previous : { status: 'idle' },
+    )
+  }, [])
 
   const themeRef = useRef<ReaderTheme>(theme)
   const fontSizeRef = useRef<number>(fontSize)
@@ -284,6 +310,7 @@ export function ReaderPage() {
         currentChapterRef.current = initialChapterHref
         currentPercentRef.current = initialProgressPercent
 
+        setCurrentCfi(initialCfi)
         setProgressPercent(initialProgressPercent)
         setChapterHref(initialChapterHref)
         setSaveState(progress.has_progress ? 'saved' : 'idle')
@@ -381,8 +408,13 @@ export function ReaderPage() {
       currentChapterRef.current = nextChapter
       currentPercentRef.current = nextPercent
 
+      setCurrentCfi(cfi)
       setChapterHref(nextChapter)
       setProgressPercent(nextPercent)
+
+      if (currentRecapCfiRef.current && currentRecapCfiRef.current !== cfi) {
+        invalidateRecapAudio()
+      }
 
       if (!initialRelocationSeen) {
         initialRelocationSeen = true
@@ -459,7 +491,7 @@ export function ReaderPage() {
       renditionRef.current = null
       locationsReadyRef.current = false
     }
-  }, [loadState, scheduleSave])
+  }, [loadState, scheduleSave, invalidateRecapAudio])
 
   // Apply theme changes while preserving the exact current EPUB CFI location.
   useEffect(() => {
@@ -531,6 +563,11 @@ export function ReaderPage() {
   useEffect(() => {
     return () => {
       recapAbortRef.current?.abort()
+      audioAbortRef.current?.abort()
+      if (audioObjectUrlRef.current) {
+        URL.revokeObjectURL(audioObjectUrlRef.current)
+        audioObjectUrlRef.current = null
+      }
     }
   }, [])
 
@@ -597,6 +634,8 @@ export function ReaderPage() {
     const controller = new AbortController()
     recapAbortRef.current = controller
 
+    invalidateRecapAudio()
+    currentRecapCfiRef.current = null
     setRecapOpen(true)
 
     const cfi = currentCfiRef.current
@@ -650,6 +689,7 @@ export function ReaderPage() {
       if (!mountedRef.current || controller.signal.aborted) {
         return
       }
+      currentRecapCfiRef.current = data.cfi
       setRecapState({ status: 'ready', data })
     } catch (error: unknown) {
       if (
@@ -669,6 +709,72 @@ export function ReaderPage() {
     } finally {
       if (recapAbortRef.current === controller) {
         recapAbortRef.current = null
+      }
+    }
+  }
+
+  const handleListenToRecap = async (data: RecapResponse) => {
+    if (!bookId) {
+      return
+    }
+    const recapKey = `${bookId}:${data.cfi}:${data.generated_at}`
+
+    // Prevent duplicate requests while audio generation is already running.
+    if (recapAudioState.status === 'loading' && recapAudioState.recapKey === recapKey) {
+      return
+    }
+
+    // Reuse cached audio for the exact same recap during this session.
+    if (recapAudioState.status === 'ready' && recapAudioState.recapKey === recapKey) {
+      const player = audioElementRef.current
+      if (player) {
+        player.currentTime = 0
+        void player.play().catch(() => {
+          // Ignore autoplay restrictions; user can press play in controls.
+        })
+      }
+      return
+    }
+
+    invalidateRecapAudio()
+    const controller = new AbortController()
+    audioAbortRef.current = controller
+    setRecapAudioState({ status: 'loading', recapKey })
+
+    try {
+      const blob = await generateRecapAudio(
+        bookId,
+        { text: data.recap, cfi: data.cfi },
+        controller.signal,
+      )
+      if (!mountedRef.current || controller.signal.aborted) {
+        return
+      }
+      const objectUrl = URL.createObjectURL(blob)
+      if (audioObjectUrlRef.current) {
+        URL.revokeObjectURL(audioObjectUrlRef.current)
+      }
+      audioObjectUrlRef.current = objectUrl
+      setRecapAudioState({ status: 'ready', recapKey, objectUrl })
+    } catch (error: unknown) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        (error instanceof DOMException && error.name === 'AbortError')
+      ) {
+        return
+      }
+      setRecapAudioState({
+        status: 'error',
+        recapKey,
+        message:
+          error instanceof Error
+            ? error.message
+            : 'Failed to generate voice recap.',
+      })
+    } finally {
+      if (audioAbortRef.current === controller) {
+        audioAbortRef.current = null
       }
     }
   }
@@ -946,31 +1052,100 @@ export function ReaderPage() {
                 </div>
               )}
 
-              {recapState.status === 'ready' && (
-                <>
-                  <p className="recap-meta">
-                    Covers through{' '}
-                    <strong>
-                      {Math.round(recapState.data.progress_percent)}%
-                    </strong>
-                    {findChapterLabel(tocItems, recapState.data.chapter_href)
-                      ? ` · ${findChapterLabel(tocItems, recapState.data.chapter_href)}`
-                      : ''}
-                    {recapState.data.chunk_count > 1
-                      ? ` · ${recapState.data.chunk_count} sections`
-                      : ''}
-                  </p>
-                  <div className="recap-paragraphs">
-                    {recapState.data.recap
-                      .split(/\n{2,}/)
-                      .map((paragraph) => paragraph.trim())
-                      .filter(Boolean)
-                      .map((paragraph, index) => (
-                        <p key={index}>{paragraph}</p>
-                      ))}
-                  </div>
-                </>
-              )}
+              {recapState.status === 'ready' && (() => {
+                const activeRecap = recapState.data
+                const activeRecapKey = `${bookId}:${activeRecap.cfi}:${activeRecap.generated_at}`
+                const isAudioLoading =
+                  recapAudioState.status === 'loading' &&
+                  recapAudioState.recapKey === activeRecapKey
+                const hasReadyAudio =
+                  recapAudioState.status === 'ready' &&
+                  recapAudioState.recapKey === activeRecapKey
+                const audioError =
+                  recapAudioState.status === 'error' &&
+                  recapAudioState.recapKey === activeRecapKey
+                    ? recapAudioState.message
+                    : null
+                const positionChanged =
+                  currentCfi !== null && currentCfi !== activeRecap.cfi
+
+                return (
+                  <>
+                    <p className="recap-meta">
+                      Covers through{' '}
+                      <strong>
+                        {Math.round(activeRecap.progress_percent)}%
+                      </strong>
+                      {findChapterLabel(tocItems, activeRecap.chapter_href)
+                        ? ` · ${findChapterLabel(tocItems, activeRecap.chapter_href)}`
+                        : ''}
+                      {activeRecap.chunk_count > 1
+                        ? ` · ${activeRecap.chunk_count} sections`
+                        : ''}
+                    </p>
+
+                    <div className="recap-audio-section">
+                      {positionChanged ? (
+                        <p className="recap-audio-stale">
+                          Reading position changed. Generate a fresh recap for
+                          updated audio.
+                        </p>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="reader-btn recap-listen-btn"
+                            onClick={() => void handleListenToRecap(activeRecap)}
+                            disabled={isAudioLoading}
+                          >
+                            {isAudioLoading
+                              ? 'Generating audio…'
+                              : hasReadyAudio
+                                ? 'Replay recap'
+                                : 'Listen to recap'}
+                          </button>
+
+                          {audioError && (
+                            <div className="recap-audio-error" role="alert">
+                              <p>{audioError}</p>
+                              <button
+                                type="button"
+                                className="reader-btn"
+                                onClick={() =>
+                                  void handleListenToRecap(activeRecap)
+                                }
+                                disabled={isAudioLoading}
+                              >
+                                Retry audio
+                              </button>
+                            </div>
+                          )}
+
+                          {hasReadyAudio && (
+                            <audio
+                              ref={audioElementRef}
+                              className="recap-audio-player"
+                              controls
+                              src={recapAudioState.objectUrl}
+                              aria-label="Voice recap player"
+                            />
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    <div className="recap-paragraphs">
+                      {activeRecap.recap
+                        .split(/\n{2,}/)
+                        .map((paragraph) => paragraph.trim())
+                        .filter(Boolean)
+                        .map((paragraph, index) => (
+                          <p key={index}>{paragraph}</p>
+                        ))}
+                    </div>
+                  </>
+                )
+              })()}
             </div>
           </aside>
         )}

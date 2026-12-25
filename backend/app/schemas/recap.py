@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 
 class RecapResponse(BaseModel):
@@ -16,3 +16,26 @@ class RecapResponse(BaseModel):
     chunk_count: int
     characters_processed: int
     generated_at: datetime
+
+
+class RecapAudioRequest(BaseModel):
+    """Request payload for synthesizing an already-generated recap into audio."""
+
+    text: str = Field(..., min_length=1, max_length=20000)
+    cfi: str | None = Field(default=None, max_length=2048)
+
+    @field_validator("text")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Recap text must not be blank.")
+        return stripped
+
+    @field_validator("cfi")
+    @classmethod
+    def normalize_cfi(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None

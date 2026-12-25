@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -14,7 +14,7 @@ from app.models.book import Book
 from app.models.reading_progress import ReadingProgress
 from app.schemas.book import BookResponse
 from app.schemas.reading_progress import ReadingProgressResponse, ReadingProgressUpdate
-from app.schemas.recap import RecapResponse
+from app.schemas.recap import RecapAudioRequest, RecapResponse
 from app.services.epub import (
     InvalidEpubError,
     parse_and_validate_epub,
@@ -25,6 +25,11 @@ from app.services.sarvam import (
     SarvamClient,
     SarvamServiceError,
     get_sarvam_client,
+)
+from app.services.sarvam_tts import (
+    SarvamTtsClient,
+    SarvamTtsError,
+    get_sarvam_tts_client,
 )
 from app.services.storage import (
     cleanup_stored_files,
@@ -369,4 +374,48 @@ def create_book_recap(
         chunk_count=result.chunk_count,
         characters_processed=extracted.characters_extracted,
         generated_at=datetime.now(timezone.utc),
+    )
+
+
+@router.post("/{book_id}/recap/audio")
+def create_recap_audio(
+    book_id: UUID,
+    payload: RecapAudioRequest,
+    db: Session = Depends(get_db),
+    tts_client: SarvamTtsClient = Depends(get_sarvam_tts_client),
+) -> Response:
+    """Convert an existing recap into WAV audio via Sarvam TTS without calling the LLM."""
+    book = db.get(Book, book_id)
+    if book is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book not found.",
+        )
+
+    statement = select(ReadingProgress).where(ReadingProgress.book_id == book_id)
+    progress = db.scalar(statement)
+    if progress is None or not progress.cfi.strip():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No saved reading progress found for this book.",
+        )
+
+    if payload.cfi is not None and payload.cfi != progress.cfi.strip():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Reading position has changed since this recap was generated. Generate a fresh recap first.",
+        )
+
+    try:
+        result = tts_client.synthesize_text(payload.text)
+    except SarvamTtsError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    return Response(
+        content=result.audio_bytes,
+        media_type=result.content_type,
+        headers={
+            "Content-Disposition": 'inline; filename="recap.wav"',
+            "Cache-Control": "no-store",
+        },
     )
