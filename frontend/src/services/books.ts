@@ -58,6 +58,16 @@ export interface FullBookRecapResponse {
   generated_at: string
 }
 
+export interface FullBookRecapAudioResponse {
+  book_id: string
+  audio_url: string
+  content_type: string
+  expires_in: number | null
+  expires_at: string | null
+  cached: boolean
+  size_bytes: number | null
+}
+
 export class ApiError extends Error {
   readonly status: number
 
@@ -341,4 +351,46 @@ export async function generateFullBookRecap(
   }
 
   return (await response.json()) as FullBookRecapResponse
+}
+
+export async function generateFullBookRecapAudio(
+  bookId: string,
+  payload: RecapAudioRequest,
+  signal?: AbortSignal,
+): Promise<FullBookRecapAudioResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/recap/full/audio`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal,
+    },
+  )
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to generate full-book voice recap (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  const data = (await response.json()) as FullBookRecapAudioResponse
+  if (!data.audio_url || typeof data.audio_url !== 'string') {
+    throw new Error('Server did not return a valid audio playback URL.')
+  }
+
+  // Keep absolute signed URLs (Supabase) untouched; resolve relative URLs (local dev).
+  const resolvedUrl = /^https?:\/\//i.test(data.audio_url)
+    ? data.audio_url
+    : `${getApiBaseUrl()}${data.audio_url.startsWith('/') ? data.audio_url : `/${data.audio_url}`}`
+
+  return {
+    ...data,
+    audio_url: resolvedUrl,
+  }
 }

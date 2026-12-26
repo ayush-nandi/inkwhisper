@@ -11,6 +11,7 @@ import {
   fetchBookFile,
   fetchReadingProgress,
   generateFullBookRecap,
+  generateFullBookRecapAudio,
   generateRecap,
   generateRecapAudio,
   saveReadingProgress,
@@ -39,8 +40,27 @@ type FullBookRecapState =
 type RecapAudioState =
   | { status: 'idle' }
   | { status: 'loading'; recapKey: string }
-  | { status: 'ready'; recapKey: string; objectUrl: string }
+  | {
+      status: 'ready'
+      recapKey: string
+      audioUrl: string
+      isObjectUrl: boolean
+      expiresAt: string | null
+    }
   | { status: 'error'; recapKey: string; message: string }
+
+const SIGNED_URL_EXPIRY_BUFFER_MS = 30_000
+
+function isAudioUrlExpired(expiresAt: string | null): boolean {
+  if (!expiresAt) {
+    return false
+  }
+  const expiryMs = Date.parse(expiresAt)
+  if (!Number.isFinite(expiryMs)) {
+    return false
+  }
+  return Date.now() >= expiryMs - SIGNED_URL_EXPIRY_BUFFER_MS
+}
 
 const COMPLETION_THRESHOLD_PERCENT = 98
 
@@ -223,6 +243,7 @@ export function ReaderPage() {
   const audioObjectUrlRef = useRef<string | null>(null)
   const audioElementRef = useRef<HTMLAudioElement | null>(null)
   const currentRecapCfiRef = useRef<string | null>(null)
+  const refreshedSignedUrlKeyRef = useRef<string | null>(null)
 
   const invalidateRecapAudio = useCallback(() => {
     audioAbortRef.current?.abort()
@@ -867,7 +888,13 @@ export function ReaderPage() {
         URL.revokeObjectURL(audioObjectUrlRef.current)
       }
       audioObjectUrlRef.current = objectUrl
-      setRecapAudioState({ status: 'ready', recapKey, objectUrl })
+      setRecapAudioState({
+        status: 'ready',
+        recapKey,
+        audioUrl: objectUrl,
+        isObjectUrl: true,
+        expiresAt: null,
+      })
     } catch (error: unknown) {
       if (
         !mountedRef.current ||
@@ -896,13 +923,104 @@ export function ReaderPage() {
     return handleListenToText(recapKey, data.recap, data.cfi)
   }
 
-  const handleListenToFullRecap = (data: FullBookRecapResponse) => {
+  const handleListenToFullRecap = async (
+    data: FullBookRecapResponse,
+    forceRefresh = false,
+  ) => {
+    if (!bookId) {
+      return
+    }
     const cfi = currentCfiRef.current
     if (!cfi) {
       return
     }
     const recapKey = `full:${bookId}:${data.generated_at}`
-    return handleListenToText(recapKey, data.narration_text, cfi)
+
+    if (
+      recapAudioState.status === 'loading' &&
+      recapAudioState.recapKey === recapKey
+    ) {
+      return
+    }
+
+    if (
+      !forceRefresh &&
+      recapAudioState.status === 'ready' &&
+      recapAudioState.recapKey === recapKey &&
+      !isAudioUrlExpired(recapAudioState.expiresAt)
+    ) {
+      const player = audioElementRef.current
+      if (player) {
+        player.currentTime = 0
+        void player.play().catch(() => {
+          // Ignore autoplay restrictions; user can press play in controls.
+        })
+      }
+      return
+    }
+
+    invalidateRecapAudio()
+    if (!forceRefresh) {
+      refreshedSignedUrlKeyRef.current = null
+    }
+
+    const controller = new AbortController()
+    audioAbortRef.current = controller
+    setRecapAudioState({ status: 'loading', recapKey })
+
+    try {
+      const result = await generateFullBookRecapAudio(
+        bookId,
+        { text: data.narration_text, cfi },
+        controller.signal,
+      )
+      if (!mountedRef.current || controller.signal.aborted) {
+        return
+      }
+      setRecapAudioState({
+        status: 'ready',
+        recapKey,
+        audioUrl: result.audio_url,
+        isObjectUrl: false,
+        expiresAt: result.expires_at,
+      })
+    } catch (error: unknown) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        (error instanceof DOMException && error.name === 'AbortError')
+      ) {
+        return
+      }
+      setRecapAudioState({
+        status: 'error',
+        recapKey,
+        message:
+          error instanceof Error
+            ? error.message
+            : 'Failed to load full-book voice recap.',
+      })
+    } finally {
+      if (audioAbortRef.current === controller) {
+        audioAbortRef.current = null
+      }
+    }
+  }
+
+  const handleFullAudioPlaybackError = (data: FullBookRecapResponse) => {
+    const recapKey = `full:${bookId}:${data.generated_at}`
+    // Automatically request one fresh signed URL in case the previous link expired.
+    if (refreshedSignedUrlKeyRef.current !== recapKey) {
+      refreshedSignedUrlKeyRef.current = recapKey
+      void handleListenToFullRecap(data, true)
+      return
+    }
+    invalidateRecapAudio()
+    setRecapAudioState({
+      status: 'error',
+      recapKey,
+      message: 'Audio playback failed or the playback link expired. Please retry.',
+    })
   }
 
   const isRecapBusy =
@@ -1262,7 +1380,9 @@ export function ReaderPage() {
                               ref={audioElementRef}
                               className="recap-audio-player"
                               controls
-                              src={recapAudioState.objectUrl}
+                              preload="metadata"
+                              src={recapAudioState.audioUrl}
+                              onError={() => handleFullAudioPlaybackError(fullRecap)}
                               aria-label="Full book voice recap player"
                             />
                           )}
@@ -1422,7 +1542,7 @@ export function ReaderPage() {
                                   ref={audioElementRef}
                                   className="recap-audio-player"
                                   controls
-                                  src={recapAudioState.objectUrl}
+                                  src={recapAudioState.audioUrl}
                                   aria-label="Voice recap player"
                                 />
                               )}

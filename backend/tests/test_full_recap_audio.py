@@ -1,0 +1,370 @@
+import json
+import uuid
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.core.config import Settings, get_settings
+from app.db.base import Base
+from app.db.session import get_db
+from app.main import app
+from app.services.sarvam_tts import TtsSynthesisResult, get_sarvam_tts_client
+from app.services.storage import compute_recap_audio_cache_hash
+from tests.test_recap import build_multi_chapter_epub
+from tests.test_tts import make_wav_bytes
+
+TEST_SUPABASE_URL = "https://example-project.supabase.co"
+TEST_SECRET_KEY = "sb_secret_dummy_audio_key_never_log"
+TEST_BUCKET = "inkwhisper-books"
+
+
+class SignedSupabaseTransport:
+    """MockTransport supporting Supabase upload, authenticated read, and signed URLs."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, tuple[bytes, str]] = {}
+        self.requests: list[httpx.Request] = []
+        self.sign_counter = 0
+        self.fail_upload = False
+        self.fail_sign_after_upload = False
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        upload_prefix = f"/storage/v1/object/{TEST_BUCKET}/"
+        sign_prefix = f"/storage/v1/object/sign/{TEST_BUCKET}/"
+        auth_prefix = f"/storage/v1/object/authenticated/{TEST_BUCKET}/"
+
+        if request.method == "POST" and path.startswith(sign_prefix):
+            key = path[len(sign_prefix) :]
+            if key not in self.objects:
+                return httpx.Response(
+                    400,
+                    json={"statusCode": "404", "error": "not_found"},
+                )
+            if self.fail_sign_after_upload:
+                return httpx.Response(500, json={"error": "sign failed"})
+            self.sign_counter += 1
+            return httpx.Response(
+                200,
+                json={"signedURL": f"/object/sign/{TEST_BUCKET}/{key}?token=tok-{self.sign_counter}"},
+            )
+
+        if request.method == "POST" and path.startswith(upload_prefix):
+            if self.fail_upload:
+                return httpx.Response(500, json={"error": "upload failed"})
+            key = path[len(upload_prefix) :]
+            self.objects[key] = (
+                request.content,
+                request.headers.get("content-type", "application/octet-stream"),
+            )
+            return httpx.Response(200, json={"Key": f"{TEST_BUCKET}/{key}"})
+
+        if request.method == "GET" and path.startswith(auth_prefix):
+            key = path[len(auth_prefix) :]
+            entry = self.objects.get(key)
+            if entry is None:
+                return httpx.Response(404, json={"error": "not_found"})
+            return httpx.Response(200, content=entry[0], headers={"content-type": entry[1]})
+
+        return httpx.Response(404, json={"error": "unexpected"})
+
+
+def _make_sqlite_session_factory():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(
+        bind=engine,
+        class_=Session,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    return engine, factory
+
+
+def _upload_and_complete(client: TestClient, percent: float = 100.0) -> tuple[str, str]:
+    upload = client.post(
+        "/api/v1/books",
+        files={"file": ("complete.epub", build_multi_chapter_epub(), "application/epub+zip")},
+    )
+    assert upload.status_code == 201
+    book_id = upload.json()["id"]
+    cfi = "epubcfi(/6/10!/4/2/1:10)"
+    prog = client.put(
+        f"/api/v1/books/{book_id}/progress",
+        json={"cfi": cfi, "chapter_href": "ch3.xhtml", "progress_percent": percent},
+    )
+    assert prog.status_code == 200
+    return book_id, cfi
+
+
+@pytest.fixture
+def supabase_audio_env(monkeypatch: pytest.MonkeyPatch):
+    transport = SignedSupabaseTransport()
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(
+            transport=httpx.MockTransport(transport), **kwargs
+        ),
+    )
+
+    engine, session_factory = _make_sqlite_session_factory()
+    settings = Settings(
+        _env_file=None,
+        storage_backend="supabase",
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_secret_key=TEST_SECRET_KEY,
+        supabase_storage_bucket=TEST_BUCKET,
+        supabase_signed_url_expires_seconds=900,
+        sarvam_api_key="dummy-sarvam-key",
+    )
+    tts_calls: list[str] = []
+    sample_wav = make_wav_bytes(frame_count=200)
+
+    class FakeTtsClient:
+        def synthesize_text(self, text: str) -> TtsSynthesisResult:
+            tts_calls.append(text)
+            return TtsSynthesisResult(
+                audio_bytes=sample_wav,
+                content_type="audio/wav",
+                chunk_count=3,
+            )
+
+    def override_get_db():
+        db = session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_sarvam_tts_client] = lambda: FakeTtsClient()
+
+    client = TestClient(app)
+    try:
+        yield client, transport, tts_calls, sample_wav, settings
+    finally:
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_full_recap_audio_cache_miss_uploads_and_cache_hit_skips_tts(
+    supabase_audio_env,
+) -> None:
+    client, transport, tts_calls, sample_wav, _ = supabase_audio_env
+    book_id, cfi = _upload_and_complete(client, 100.0)
+    narration = "Full book recap of The Amber Lantern."
+
+    # 1. Cache miss: synthesizes, uploads WAV with upsert=true, returns signed URL JSON.
+    first = client.post(
+        f"/api/v1/books/{book_id}/recap/full/audio",
+        json={"text": narration, "cfi": cfi},
+    )
+    assert first.status_code == 200
+    body1 = first.json()
+    assert body1["book_id"] == book_id
+    assert body1["cached"] is False
+    assert body1["content_type"] == "audio/wav"
+    assert body1["expires_in"] == 900
+    assert body1["expires_at"] is not None
+    assert body1["size_bytes"] == len(sample_wav)
+    assert body1["audio_url"].startswith(
+        f"{TEST_SUPABASE_URL}/storage/v1/object/sign/{TEST_BUCKET}/books/{book_id}/recap-audio/"
+    )
+    assert "token=tok-1" in body1["audio_url"]
+    assert TEST_SECRET_KEY not in first.text
+    assert len(tts_calls) == 1
+
+    # Verify upload headers (upsert=true, audio/wav, apikey only for sb_secret_).
+    upload_reqs = [
+        r for r in transport.requests if r.method == "POST" and "/recap-audio/" in r.url.path and "/sign/" not in r.url.path
+    ]
+    assert len(upload_reqs) == 1
+    assert upload_reqs[0].headers["x-upsert"] == "true"
+    assert upload_reqs[0].headers["content-type"] == "audio/wav"
+    assert upload_reqs[0].headers["apikey"] == TEST_SECRET_KEY
+    assert "authorization" not in upload_reqs[0].headers
+    assert upload_reqs[0].content == sample_wav
+
+    # 2. Cache hit: returns fresh signed URL without calling Sarvam TTS or uploading again.
+    second = client.post(
+        f"/api/v1/books/{book_id}/recap/full/audio",
+        json={"text": narration, "cfi": cfi},
+    )
+    assert second.status_code == 200
+    body2 = second.json()
+    assert body2["cached"] is True
+    assert "token=tok-2" in body2["audio_url"]
+    assert len(tts_calls) == 1
+    upload_reqs_after = [
+        r for r in transport.requests if r.method == "POST" and "/recap-audio/" in r.url.path and "/sign/" not in r.url.path
+    ]
+    assert len(upload_reqs_after) == 1
+
+
+def test_cache_hash_changes_with_text_or_tts_settings() -> None:
+    base = compute_recap_audio_cache_hash(
+        text="Same recap text.",
+        model="bulbul:v4-flash",
+        speaker="shubh_en_audiobook",
+        language_code="en-IN",
+        output_format="wav",
+    )
+    diff_text = compute_recap_audio_cache_hash(
+        text="Different recap text.",
+        model="bulbul:v4-flash",
+        speaker="shubh_en_audiobook",
+        language_code="en-IN",
+        output_format="wav",
+    )
+    diff_speaker = compute_recap_audio_cache_hash(
+        text="Same recap text.",
+        model="bulbul:v4-flash",
+        speaker="other_speaker",
+        language_code="en-IN",
+        output_format="wav",
+    )
+    diff_model = compute_recap_audio_cache_hash(
+        text="Same recap text.",
+        model="bulbul:v3",
+        speaker="shubh_en_audiobook",
+        language_code="en-IN",
+        output_format="wav",
+    )
+    assert len(base) == 32
+    assert len({base, diff_text, diff_speaker, diff_model}) == 4
+
+
+def test_full_recap_audio_upload_and_sign_failures(supabase_audio_env) -> None:
+    client, transport, tts_calls, _, _ = supabase_audio_env
+    book_id, cfi = _upload_and_complete(client, 100.0)
+
+    transport.fail_upload = True
+    upload_fail = client.post(
+        f"/api/v1/books/{book_id}/recap/full/audio",
+        json={"text": "Narration that fails upload.", "cfi": cfi},
+    )
+    assert upload_fail.status_code == 502
+    assert TEST_SECRET_KEY not in upload_fail.text
+    assert len(tts_calls) == 1
+
+    transport.fail_upload = False
+    transport.fail_sign_after_upload = True
+    sign_fail = client.post(
+        f"/api/v1/books/{book_id}/recap/full/audio",
+        json={"text": "Narration that fails sign.", "cfi": cfi},
+    )
+    assert sign_fail.status_code == 502
+    assert TEST_SECRET_KEY not in sign_fail.text
+
+
+def test_full_recap_audio_rejects_incomplete_or_missing_books(supabase_audio_env) -> None:
+    client, _, tts_calls, _, _ = supabase_audio_env
+
+    missing = client.post(
+        f"/api/v1/books/{uuid.uuid4()}/recap/full/audio",
+        json={"text": "Hello."},
+    )
+    assert missing.status_code == 404
+
+    book_id, cfi = _upload_and_complete(client, 50.0)
+    incomplete = client.post(
+        f"/api/v1/books/{book_id}/recap/full/audio",
+        json={"text": "Hello.", "cfi": cfi},
+    )
+    assert incomplete.status_code == 409
+    assert tts_calls == []
+
+
+def test_short_recap_audio_endpoint_remains_inline_wav(supabase_audio_env) -> None:
+    client, transport, tts_calls, sample_wav, _ = supabase_audio_env
+    book_id, cfi = _upload_and_complete(client, 100.0)
+
+    resp = client.post(
+        f"/api/v1/books/{book_id}/recap/audio",
+        json={"text": "Short spoiler-free recap.", "cfi": cfi},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "audio/wav"
+    assert resp.content == sample_wav
+    assert len(tts_calls) == 1
+    assert not any("/recap-audio/" in r.url.path for r in transport.requests)
+
+
+def test_local_mode_caches_and_streams_full_recap_audio(tmp_path: Path) -> None:
+    engine, session_factory = _make_sqlite_session_factory()
+    settings = Settings(
+        _env_file=None,
+        storage_backend="local",
+        storage_dir=str(tmp_path),
+        sarvam_api_key="dummy-key",
+    )
+    tts_calls: list[str] = []
+    sample_wav = make_wav_bytes(frame_count=150)
+
+    class FakeTtsClient:
+        def synthesize_text(self, text: str) -> TtsSynthesisResult:
+            tts_calls.append(text)
+            return TtsSynthesisResult(
+                audio_bytes=sample_wav,
+                content_type="audio/wav",
+                chunk_count=1,
+            )
+
+    def override_get_db():
+        db = session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_sarvam_tts_client] = lambda: FakeTtsClient()
+
+    client = TestClient(app)
+    try:
+        book_id, cfi = _upload_and_complete(client, 100.0)
+        first = client.post(
+            f"/api/v1/books/{book_id}/recap/full/audio",
+            json={"text": "Local full recap.", "cfi": cfi},
+        )
+        assert first.status_code == 200
+        data1 = first.json()
+        assert data1["cached"] is False
+        assert data1["expires_in"] is None
+        assert data1["audio_url"].startswith(f"/api/v1/books/{book_id}/recap/full/audio/")
+
+        stream = client.get(data1["audio_url"])
+        assert stream.status_code == 200
+        assert stream.headers["content-type"] == "audio/wav"
+        assert stream.content == sample_wav
+
+        second = client.post(
+            f"/api/v1/books/{book_id}/recap/full/audio",
+            json={"text": "Local full recap.", "cfi": cfi},
+        )
+        assert second.status_code == 200
+        assert second.json()["cached"] is True
+        assert len(tts_calls) == 1
+
+        bad_hash = client.get(f"/api/v1/books/{book_id}/recap/full/audio/not-a-valid-hash")
+        assert bad_hash.status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(engine)
+        engine.dispose()

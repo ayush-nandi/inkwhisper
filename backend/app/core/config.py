@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     supabase_secret_key: str | None = None
     supabase_storage_bucket: str = "inkwhisper-books"
     supabase_storage_timeout_seconds: float = 30.0
+    supabase_signed_url_expires_seconds: int = 900
     max_epub_size_bytes: int = 50 * 1024 * 1024
     sarvam_api_key: str | None = None
     sarvam_model: str = "sarvam-105b"
@@ -100,6 +101,7 @@ class Settings(BaseSettings):
         "full_book_max_chunks",
         "sarvam_tts_max_chars_per_chunk",
         "sarvam_tts_max_chunks",
+        "supabase_signed_url_expires_seconds",
     )
     @classmethod
     def validate_positive_recap_limits(cls, value: int) -> int:

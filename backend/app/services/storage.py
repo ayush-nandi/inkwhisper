@@ -1,3 +1,5 @@
+import hashlib
+import json
 import logging
 import posixpath
 import urllib.parse
@@ -67,6 +69,33 @@ def build_cover_object_key(book_id: UUID, extension: str) -> str:
     return f"books/{book_id}/cover{ext}"
 
 
+def compute_recap_audio_cache_hash(
+    *,
+    text: str,
+    model: str,
+    speaker: str,
+    language_code: str,
+    output_format: str,
+) -> str:
+    """Compute a deterministic cache hash from recap text and TTS settings."""
+    canonical = json.dumps(
+        {
+            "text": text.strip(),
+            "model": model.strip(),
+            "speaker": speaker.strip(),
+            "language_code": language_code.strip(),
+            "output_format": output_format.strip().lower(),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+
+
+def build_full_recap_audio_object_key(book_id: UUID, cache_hash: str) -> str:
+    return f"books/{book_id}/recap-audio/{cache_hash}.wav"
+
+
 def _validate_object_key(object_key: str) -> str:
     """Validate and normalize a relative POSIX object key without traversal."""
     if not object_key or "\\" in object_key or object_key.startswith("/"):
@@ -102,7 +131,14 @@ class StorageBackend(ABC):
     """Abstract storage backend shared by local disk and Supabase Storage."""
 
     @abstractmethod
-    def put_object(self, object_key: str, data: bytes, content_type: str) -> None:
+    def put_object(
+        self,
+        object_key: str,
+        data: bytes,
+        content_type: str,
+        *,
+        upsert: bool = False,
+    ) -> None:
         """Store raw bytes at `object_key`."""
 
     @abstractmethod
@@ -112,6 +148,14 @@ class StorageBackend(ABC):
     @abstractmethod
     def delete_objects(self, object_keys: list[str]) -> None:
         """Best-effort deletion of one or more stored object keys."""
+
+    @abstractmethod
+    def create_signed_url(self, object_key: str, expires_in: int) -> str | None:
+        """Create a short-lived signed URL for an existing object.
+
+        Raises StorageNotFoundError if the object does not exist.
+        Returns None when the backend relies on local API streaming instead.
+        """
 
     def save_book_files(
         self,
@@ -171,7 +215,14 @@ class LocalStorageBackend(StorageBackend):
             raise StorageNotFoundError("Invalid storage object path.") from exc
         return target
 
-    def put_object(self, object_key: str, data: bytes, content_type: str) -> None:
+    def put_object(
+        self,
+        object_key: str,
+        data: bytes,
+        content_type: str,
+        *,
+        upsert: bool = False,
+    ) -> None:
         target = self._resolve_local_path(object_key)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -203,6 +254,12 @@ class LocalStorageBackend(StorageBackend):
                 target.unlink(missing_ok=True)
             except (StorageNotFoundError, OSError):
                 logger.warning("Failed to remove local object during cleanup")
+
+    def create_signed_url(self, object_key: str, expires_in: int) -> str | None:
+        target = self._resolve_local_path(object_key)
+        if not target.is_file():
+            raise StorageNotFoundError("Stored file not found.")
+        return None
 
 
 class SupabaseStorageBackend(StorageBackend):
@@ -241,7 +298,14 @@ class SupabaseStorageBackend(StorageBackend):
                     return True
         return False
 
-    def put_object(self, object_key: str, data: bytes, content_type: str) -> None:
+    def put_object(
+        self,
+        object_key: str,
+        data: bytes,
+        content_type: str,
+        *,
+        upsert: bool = False,
+    ) -> None:
         self._require_config()
         encoded_key = self._encode_object_key(object_key)
         encoded_bucket = urllib.parse.quote(self._bucket, safe="")
@@ -249,7 +313,7 @@ class SupabaseStorageBackend(StorageBackend):
         headers = {
             **_build_supabase_auth_headers(self._api_key),
             "Content-Type": content_type,
-            "x-upsert": "false",
+            "x-upsert": "true" if upsert else "false",
         }
 
         try:
@@ -390,6 +454,88 @@ class SupabaseStorageBackend(StorageBackend):
                 type(exc).__name__,
                 len(valid_keys),
             )
+
+    def create_signed_url(self, object_key: str, expires_in: int) -> str:
+        self._require_config()
+        encoded_key = self._encode_object_key(object_key)
+        encoded_bucket = urllib.parse.quote(self._bucket, safe="")
+        url = f"{self._base_url}/storage/v1/object/sign/{encoded_bucket}/{encoded_key}"
+        headers = {
+            **_build_supabase_auth_headers(self._api_key),
+            "Content-Type": "application/json",
+        }
+
+        try:
+            with httpx.Client(timeout=self._timeout) as client:
+                response = client.post(
+                    url,
+                    headers=headers,
+                    json={"expiresIn": expires_in},
+                )
+        except httpx.TimeoutException as exc:
+            logger.warning("Supabase Storage sign URL timed out (bucket=%s)", self._bucket)
+            raise StorageError(
+                "Timed out while creating audio playback URL.",
+                status_code=504,
+            ) from exc
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Supabase Storage sign URL transport error (%s)",
+                type(exc).__name__,
+            )
+            raise StorageError(
+                "Failed to reach cloud file storage.",
+                status_code=502,
+            ) from exc
+
+        if self._is_not_found_response(response):
+            raise StorageNotFoundError("Stored file not found.")
+
+        if response.status_code in (401, 403):
+            logger.warning(
+                "Supabase Storage rejected sign URL credentials (status=%d, bucket=%s)",
+                response.status_code,
+                self._bucket,
+            )
+            raise StorageError(
+                "Cloud storage authentication failed.",
+                status_code=502,
+            )
+
+        if response.status_code >= 400:
+            logger.warning(
+                "Supabase Storage sign URL failed (status=%d, bucket=%s)",
+                response.status_code,
+                self._bucket,
+            )
+            raise StorageError(
+                "Failed to create audio playback URL.",
+                status_code=502,
+            )
+
+        try:
+            body = response.json()
+            raw_signed = body.get("signedURL") if isinstance(body, dict) else None
+        except ValueError as exc:
+            raise StorageError(
+                "Received an invalid response from cloud storage.",
+                status_code=502,
+            ) from exc
+
+        if not isinstance(raw_signed, str) or not raw_signed.strip():
+            raise StorageError(
+                "Cloud storage did not return a signed URL.",
+                status_code=502,
+            )
+
+        signed_path = raw_signed.strip()
+        if signed_path.startswith(("http://", "https://")):
+            return signed_path
+        if signed_path.startswith("/storage/v1/"):
+            return f"{self._base_url}{signed_path}"
+        if signed_path.startswith("/"):
+            return f"{self._base_url}/storage/v1{signed_path}"
+        return f"{self._base_url}/storage/v1/{signed_path}"
 
 
 def get_storage_backend(

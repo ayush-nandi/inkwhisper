@@ -1,7 +1,8 @@
 import logging
+import re
 import uuid
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from threading import Lock
 from uuid import UUID
@@ -18,7 +19,12 @@ from app.models.book import Book
 from app.models.reading_progress import ReadingProgress
 from app.schemas.book import BookResponse
 from app.schemas.reading_progress import ReadingProgressResponse, ReadingProgressUpdate
-from app.schemas.recap import FullBookRecapResponse, RecapAudioRequest, RecapResponse
+from app.schemas.recap import (
+    FullBookRecapAudioResponse,
+    FullBookRecapResponse,
+    RecapAudioRequest,
+    RecapResponse,
+)
 from app.services.epub import (
     InvalidEpubError,
     parse_and_validate_epub,
@@ -44,9 +50,13 @@ from app.services.storage import (
     StorageBackend,
     StorageError,
     StorageNotFoundError,
+    build_full_recap_audio_object_key,
+    compute_recap_audio_cache_hash,
     content_type_for_extension,
     get_storage_backend,
 )
+
+_CACHE_HASH_RE = re.compile(r"^[0-9a-f]{32}$")
 
 logger = logging.getLogger(__name__)
 
@@ -516,3 +526,168 @@ def create_full_book_recap(
             _full_book_recap_cache.popitem(last=False)
 
     return response
+
+
+@router.post("/{book_id}/recap/full/audio", response_model=FullBookRecapAudioResponse)
+def create_full_book_recap_audio(
+    book_id: UUID,
+    payload: RecapAudioRequest,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
+    tts_client: SarvamTtsClient = Depends(get_sarvam_tts_client),
+) -> FullBookRecapAudioResponse:
+    """Synthesize (or reuse cached) full-book WAV audio and return a playback URL.
+
+    In Supabase mode, uploads the WAV directly to the private bucket and returns
+    a short-lived signed URL so large audio files bypass Vercel's HTTP response path.
+    In local mode, returns a backend streaming URL backed by local storage.
+    """
+    book = db.get(Book, book_id)
+    if book is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book not found.",
+        )
+
+    statement = select(ReadingProgress).where(ReadingProgress.book_id == book_id)
+    progress = db.scalar(statement)
+    if progress is None or not progress.cfi.strip():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Complete the book before generating full-book recap audio.",
+        )
+
+    threshold = settings.book_completion_threshold_percent
+    if progress.progress_percent < threshold:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Complete the book before generating full-book recap audio "
+                f"(currently at {progress.progress_percent:.1f}%, requires at least {threshold:.0f}%)."
+            ),
+        )
+
+    cache_hash = compute_recap_audio_cache_hash(
+        text=payload.text,
+        model=settings.sarvam_tts_model,
+        speaker=settings.sarvam_tts_speaker,
+        language_code=settings.sarvam_tts_language_code,
+        output_format=settings.sarvam_tts_output_format,
+    )
+    object_key = build_full_recap_audio_object_key(book_id, cache_hash)
+    expires_in = settings.supabase_signed_url_expires_seconds
+    local_stream_url = f"{settings.api_v1_prefix}/books/{book_id}/recap/full/audio/{cache_hash}"
+
+    # 1. Check cache first (issuing a fresh signed URL without calling Sarvam TTS).
+    try:
+        signed_url = storage.create_signed_url(object_key, expires_in)
+    except StorageNotFoundError:
+        signed_url = None
+        cache_hit = False
+    except StorageError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    else:
+        cache_hit = True
+
+    if cache_hit:
+        if signed_url is not None:
+            expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+            return FullBookRecapAudioResponse(
+                book_id=book_id,
+                audio_url=signed_url,
+                content_type="audio/wav",
+                expires_in=expires_in,
+                expires_at=expires_at,
+                cached=True,
+            )
+        return FullBookRecapAudioResponse(
+            book_id=book_id,
+            audio_url=local_stream_url,
+            content_type="audio/wav",
+            expires_in=None,
+            expires_at=None,
+            cached=True,
+        )
+
+    # 2. Cache miss: synthesize full-book recap audio with existing Sarvam TTS pipeline.
+    try:
+        result = tts_client.synthesize_text(payload.text)
+    except SarvamTtsError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    # 3. Persist WAV directly to the configured storage backend (upsert=True handles races).
+    try:
+        storage.put_object(object_key, result.audio_bytes, result.content_type, upsert=True)
+    except StorageError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    # 4. Issue a short-lived signed URL (or local streaming URL in local dev mode).
+    try:
+        signed_url = storage.create_signed_url(object_key, expires_in)
+    except StorageError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    if signed_url is not None:
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+        return FullBookRecapAudioResponse(
+            book_id=book_id,
+            audio_url=signed_url,
+            content_type=result.content_type,
+            expires_in=expires_in,
+            expires_at=expires_at,
+            cached=False,
+            size_bytes=len(result.audio_bytes),
+        )
+
+    return FullBookRecapAudioResponse(
+        book_id=book_id,
+        audio_url=local_stream_url,
+        content_type=result.content_type,
+        expires_in=None,
+        expires_at=None,
+        cached=False,
+        size_bytes=len(result.audio_bytes),
+    )
+
+
+@router.get("/{book_id}/recap/full/audio/{cache_hash}")
+def get_cached_full_book_recap_audio(
+    book_id: UUID,
+    cache_hash: str,
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage_backend),
+) -> Response:
+    """Stream cached full-book recap WAV audio (used in local development mode)."""
+    if not _CACHE_HASH_RE.match(cache_hash):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Audio recap not found.",
+        )
+
+    book = db.get(Book, book_id)
+    if book is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book not found.",
+        )
+
+    object_key = build_full_recap_audio_object_key(book_id, cache_hash)
+    try:
+        audio_bytes = storage.read_object(object_key)
+    except StorageNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Audio recap not found.",
+        ) from exc
+    except StorageError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    return Response(
+        content=audio_bytes,
+        media_type="audio/wav",
+        headers={
+            "Content-Disposition": 'inline; filename="full-recap.wav"',
+            "Cache-Control": "private, max-age=900",
+        },
+    )

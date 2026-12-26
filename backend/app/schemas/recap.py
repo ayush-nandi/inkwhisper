@@ -57,3 +57,15 @@ class FullBookRecapResponse(BaseModel):
     characters_processed: int
     cached: bool
     generated_at: datetime
+
+
+class FullBookRecapAudioResponse(BaseModel):
+    """Short-lived playback URL for a cached or freshly synthesized full-book WAV recap."""
+
+    book_id: UUID
+    audio_url: str
+    content_type: str = "audio/wav"
+    expires_in: int | None = None
+    expires_at: datetime | None = None
+    cached: bool
+    size_bytes: int | None = None
