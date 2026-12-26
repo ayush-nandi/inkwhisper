@@ -220,6 +220,8 @@ type RecapAudioState =
   | { status: 'error'; recapKey: string; message: string }
 
 const SIGNED_URL_EXPIRY_BUFFER_MS = 30_000
+const FULL_RECAP_TIMEOUT_MS = 180_000
+const FULL_AUDIO_TIMEOUT_MS = 180_000
 
 function isAudioUrlExpired(expiresAt: string | null): boolean {
   if (!expiresAt) {
@@ -230,6 +232,49 @@ function isAudioUrlExpired(expiresAt: string | null): boolean {
     return false
   }
   return Date.now() >= expiryMs - SIGNED_URL_EXPIRY_BUFFER_MS
+}
+
+function summarizeAudioUrl(rawUrl: string): {
+  origin: string
+  pathname: string
+  hasTokenParam: boolean
+} {
+  try {
+    const parsed = new URL(rawUrl, window.location.origin)
+    return {
+      origin: parsed.origin,
+      pathname: parsed.pathname,
+      hasTokenParam: parsed.searchParams.has('token'),
+    }
+  } catch {
+    return {
+      origin: 'unparseable',
+      pathname: '',
+      hasTokenParam: rawUrl.includes('token='),
+    }
+  }
+}
+
+function nowMs(): number {
+  return performance.now()
+}
+
+function elapsedMsSince(startedAt: number): number {
+  return Math.round(performance.now() - startedAt)
+}
+
+function describeMediaError(audio: HTMLAudioElement): {
+  code: number | null
+  message: string | null
+  networkState: number
+  readyState: number
+} {
+  return {
+    code: audio.error?.code ?? null,
+    message: audio.error?.message || null,
+    networkState: audio.networkState,
+    readyState: audio.readyState,
+  }
 }
 
 const COMPLETION_THRESHOLD_PERCENT = 98
@@ -416,8 +461,12 @@ export function ReaderPage() {
   const [recapAudioState, setRecapAudioState] = useState<RecapAudioState>({
     status: 'idle',
   })
+  const [fullRecapElapsedSec, setFullRecapElapsedSec] = useState(0)
+  const [fullAudioElapsedSec, setFullAudioElapsedSec] = useState(0)
   const recapAbortRef = useRef<AbortController | null>(null)
   const audioAbortRef = useRef<AbortController | null>(null)
+  const fullRecapInFlightRef = useRef(false)
+  const fullAudioInFlightRef = useRef(false)
   const audioObjectUrlRef = useRef<string | null>(null)
   const audioElementRef = useRef<HTMLAudioElement | null>(null)
   const currentRecapCfiRef = useRef<string | null>(null)
@@ -426,6 +475,7 @@ export function ReaderPage() {
   const invalidateRecapAudio = useCallback(() => {
     audioAbortRef.current?.abort()
     audioAbortRef.current = null
+    fullAudioInFlightRef.current = false
     if (audioObjectUrlRef.current) {
       URL.revokeObjectURL(audioObjectUrlRef.current)
       audioObjectUrlRef.current = null
@@ -434,6 +484,37 @@ export function ReaderPage() {
       previous.status === 'idle' ? previous : { status: 'idle' },
     )
   }, [])
+
+  // Track elapsed seconds for separate text recap and audio generation loading states.
+  const isFullRecapGenerating = fullRecapState.status === 'generating'
+  useEffect(() => {
+    if (!isFullRecapGenerating) {
+      return
+    }
+    const timer = window.setInterval(() => {
+      setFullRecapElapsedSec((prev) => prev + 1)
+    }, 1000)
+    return () => {
+      window.clearInterval(timer)
+      setFullRecapElapsedSec(0)
+    }
+  }, [isFullRecapGenerating])
+
+  const isFullAudioGenerating =
+    recapAudioState.status === 'loading' &&
+    recapAudioState.recapKey.startsWith('full:')
+  useEffect(() => {
+    if (!isFullAudioGenerating) {
+      return
+    }
+    const timer = window.setInterval(() => {
+      setFullAudioElapsedSec((prev) => prev + 1)
+    }, 1000)
+    return () => {
+      window.clearInterval(timer)
+      setFullAudioElapsedSec(0)
+    }
+  }, [isFullAudioGenerating])
 
   const themeRef = useRef<ReaderTheme>(theme)
   const fontSizeRef = useRef<number>(fontSize)
@@ -577,6 +658,23 @@ export function ReaderPage() {
     }
   }, [flushPendingSave])
 
+  const handleCloseRecap = useCallback(() => {
+    recapAbortRef.current?.abort()
+    recapAbortRef.current = null
+    fullRecapInFlightRef.current = false
+    setFullRecapState((previous) =>
+      previous.status === 'saving_location' || previous.status === 'generating'
+        ? { status: 'idle' }
+        : previous,
+    )
+    setRecapState((previous) =>
+      previous.status === 'saving_location' || previous.status === 'generating'
+        ? { status: 'idle' }
+        : previous,
+    )
+    setRecapOpen(false)
+  }, [])
+
   // Load book metadata, saved progress, and EPUB bytes from the backend.
   useEffect(() => {
     if (!bookId) {
@@ -588,6 +686,18 @@ export function ReaderPage() {
     restorationStateRef.current = 'initializing'
     userNavigatedRef.current = false
     savedTargetRef.current = null
+    currentRecapCfiRef.current = null
+    refreshedSignedUrlKeyRef.current = null
+    recapAbortRef.current?.abort()
+    recapAbortRef.current = null
+    audioAbortRef.current?.abort()
+    audioAbortRef.current = null
+    fullRecapInFlightRef.current = false
+    fullAudioInFlightRef.current = false
+    if (audioObjectUrlRef.current) {
+      URL.revokeObjectURL(audioObjectUrlRef.current)
+      audioObjectUrlRef.current = null
+    }
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = null
@@ -637,6 +747,10 @@ export function ReaderPage() {
         setChapterHref(initialChapterHref)
         setIsBookAtEnd(initialProgressPercent >= COMPLETION_THRESHOLD_PERCENT)
         setSaveState(progress.has_progress ? 'saved' : 'idle')
+        setRecapOpen(false)
+        setRecapState({ status: 'idle' })
+        setFullRecapState({ status: 'idle' })
+        setRecapAudioState({ status: 'idle' })
         setLoadState({
           status: 'ready',
           data: {
@@ -1307,9 +1421,7 @@ export function ReaderPage() {
         void renditionRef.current.next()
       } else if (event.key === 'Escape') {
         if (recapOpen) {
-          recapAbortRef.current?.abort()
-          recapAbortRef.current = null
-          setRecapOpen(false)
+          handleCloseRecap()
         } else if (tocOpen) {
           setTocOpen(false)
         }
@@ -1317,12 +1429,14 @@ export function ReaderPage() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [loadState.status, tocOpen, recapOpen, markUserNavigation])
+  }, [loadState.status, tocOpen, recapOpen, markUserNavigation, handleCloseRecap])
 
   useEffect(() => {
     return () => {
       recapAbortRef.current?.abort()
       audioAbortRef.current?.abort()
+      fullRecapInFlightRef.current = false
+      fullAudioInFlightRef.current = false
       if (audioObjectUrlRef.current) {
         URL.revokeObjectURL(audioObjectUrlRef.current)
         audioObjectUrlRef.current = null
@@ -1380,12 +1494,6 @@ export function ReaderPage() {
     setRenderError(null)
     setLoadState({ status: 'loading' })
     setLoadAttempt((previous) => previous + 1)
-  }
-
-  const handleCloseRecap = () => {
-    recapAbortRef.current?.abort()
-    recapAbortRef.current = null
-    setRecapOpen(false)
   }
 
   const handleRequestRecap = async () => {
@@ -1490,89 +1598,154 @@ export function ReaderPage() {
     if (!bookId) {
       return
     }
+    // Reopen an already-loaded full-book recap without hitting the backend again.
+    if (fullRecapState.status === 'ready' && !fullRecapInFlightRef.current) {
+      setRecapMode('full')
+      setRecapOpen(true)
+      return
+    }
+    // Prevent duplicate concurrent requests from rapid double-clicks.
+    if (fullRecapInFlightRef.current) {
+      setRecapMode('full')
+      setRecapOpen(true)
+      return
+    }
+
+    fullRecapInFlightRef.current = true
     recapAbortRef.current?.abort()
     const controller = new AbortController()
     recapAbortRef.current = controller
+    let timedOut = false
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, FULL_RECAP_TIMEOUT_MS)
 
     setRecapMode('full')
     setRecapOpen(true)
 
-    const cfi = currentCfiRef.current
-    if (!cfi) {
-      setFullRecapState({
-        status: 'error',
-        message: 'Reading position is not ready yet. Please open the final page first.',
-      })
-      return
-    }
-
-    if (
-      restorationStateRef.current !== 'ready' &&
-      savedTargetRef.current?.cfi
-    ) {
-      console.debug('[InkWhisper:progress] save:skipped', {
-        bookId,
-        reason: 'full_recap_restoration_not_ready',
-        restorationState: restorationStateRef.current,
-        savedCfi: savedTargetRef.current.cfi,
-      })
-    } else {
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current)
-        saveTimerRef.current = null
-      }
-      pendingPayloadRef.current = null
-
-      setFullRecapState({ status: 'saving_location' })
-
-      try {
-        await commitSave({
-          cfi,
-          chapter_href: currentChapterRef.current,
-          progress_percent: currentPercentRef.current,
-        })
-        if (!mountedRef.current || controller.signal.aborted) {
-          return
-        }
-      } catch (error: unknown) {
-        if (!mountedRef.current || controller.signal.aborted) {
-          return
-        }
-        const message =
-          error instanceof Error
-            ? error.message
-            : 'Could not save your reading position.'
+    try {
+      const cfi = currentCfiRef.current
+      if (!cfi) {
         setFullRecapState({
           status: 'error',
-          message: `Unable to save your reading position: ${message}`,
+          message: 'Reading position is not ready yet. Please open the final page first.',
         })
         return
       }
-    }
 
-    setFullRecapState({ status: 'generating' })
-    try {
-      const data = await generateFullBookRecap(bookId, controller.signal)
-      if (!mountedRef.current || controller.signal.aborted) {
-        return
-      }
-      setFullRecapState({ status: 'ready', data })
-    } catch (error: unknown) {
       if (
-        !mountedRef.current ||
-        controller.signal.aborted ||
-        (error instanceof DOMException && error.name === 'AbortError')
+        restorationStateRef.current !== 'ready' &&
+        savedTargetRef.current?.cfi
       ) {
-        return
+        console.debug('[InkWhisper:progress] save:skipped', {
+          bookId,
+          reason: 'full_recap_restoration_not_ready',
+          restorationState: restorationStateRef.current,
+          savedCfi: savedTargetRef.current.cfi,
+        })
+      } else {
+        if (saveTimerRef.current !== null) {
+          window.clearTimeout(saveTimerRef.current)
+          saveTimerRef.current = null
+        }
+        pendingPayloadRef.current = null
+
+        setFullRecapState({ status: 'saving_location' })
+
+        try {
+          await commitSave({
+            cfi,
+            chapter_href: currentChapterRef.current,
+            progress_percent: currentPercentRef.current,
+          })
+          if (!mountedRef.current || controller.signal.aborted) {
+            if (timedOut && mountedRef.current) {
+              setFullRecapState({
+                status: 'error',
+                message: 'Full-book recap request timed out while confirming your reading position. Please retry.',
+              })
+            }
+            return
+          }
+        } catch (error: unknown) {
+          if (!mountedRef.current || controller.signal.aborted) {
+            if (timedOut && mountedRef.current) {
+              setFullRecapState({
+                status: 'error',
+                message: 'Full-book recap request timed out while confirming your reading position. Please retry.',
+              })
+            }
+            return
+          }
+          const message =
+            error instanceof Error
+              ? error.message
+              : 'Could not save your reading position.'
+          setFullRecapState({
+            status: 'error',
+            message: `Unable to save your reading position: ${message}`,
+          })
+          return
+        }
       }
-      setFullRecapState({
-        status: 'error',
-        message:
-          error instanceof Error
-            ? error.message
-            : 'Failed to generate full-book recap.',
-      })
+
+      setFullRecapElapsedSec(0)
+      setFullRecapState({ status: 'generating' })
+      const recapStartedAt = nowMs()
+      console.debug('[InkWhisper:fullAudio] text_recap:start', { bookId })
+      try {
+        const data = await generateFullBookRecap(bookId, controller.signal)
+        if (!mountedRef.current || controller.signal.aborted) {
+          return
+        }
+        console.debug('[InkWhisper:fullAudio] text_recap:ok', {
+          bookId,
+          elapsedMs: elapsedMsSince(recapStartedAt),
+          cached: data.cached,
+          chaptersIncluded: data.chapters_included,
+          chunkCount: data.chunk_count,
+          narrationChars: data.narration_text.length,
+        })
+        setFullRecapState({ status: 'ready', data })
+      } catch (error: unknown) {
+        if (!mountedRef.current) {
+          return
+        }
+        if (timedOut) {
+          console.debug('[InkWhisper:fullAudio] text_recap:timeout', {
+            bookId,
+            elapsedMs: elapsedMsSince(recapStartedAt),
+          })
+          setFullRecapState({
+            status: 'error',
+            message: 'Full-book recap generation took too long and timed out. Please retry — any completed recap will load instantly from cache.',
+          })
+          return
+        }
+        if (
+          controller.signal.aborted ||
+          (error instanceof DOMException && error.name === 'AbortError')
+        ) {
+          return
+        }
+        console.debug('[InkWhisper:fullAudio] text_recap:error', {
+          bookId,
+          elapsedMs: elapsedMsSince(recapStartedAt),
+          status: error instanceof ApiError ? error.status : null,
+          error: error instanceof Error ? error.name : 'unknown',
+        })
+        setFullRecapState({
+          status: 'error',
+          message:
+            error instanceof Error
+              ? error.message
+              : 'Failed to generate full-book recap.',
+        })
+      }
     } finally {
+      window.clearTimeout(timeoutId)
+      fullRecapInFlightRef.current = false
       if (recapAbortRef.current === controller) {
         recapAbortRef.current = null
       }
@@ -1662,18 +1835,25 @@ export function ReaderPage() {
     forceRefresh = false,
   ) => {
     if (!bookId) {
+      console.debug('[InkWhisper:fullAudio] request:skipped', { reason: 'missing_book_id' })
       return
     }
     const cfi = currentCfiRef.current
     if (!cfi) {
+      console.debug('[InkWhisper:fullAudio] request:skipped', { bookId, reason: 'missing_cfi' })
       return
     }
     const recapKey = `full:${bookId}:${data.generated_at}`
 
     if (
-      recapAudioState.status === 'loading' &&
-      recapAudioState.recapKey === recapKey
+      fullAudioInFlightRef.current ||
+      (recapAudioState.status === 'loading' &&
+        recapAudioState.recapKey === recapKey)
     ) {
+      console.debug('[InkWhisper:fullAudio] request:skipped', {
+        bookId,
+        reason: 'already_loading',
+      })
       return
     }
 
@@ -1683,11 +1863,18 @@ export function ReaderPage() {
       recapAudioState.recapKey === recapKey &&
       !isAudioUrlExpired(recapAudioState.expiresAt)
     ) {
+      console.debug('[InkWhisper:fullAudio] request:reused_client_url', {
+        bookId,
+        expiresAt: recapAudioState.expiresAt,
+      })
       const player = audioElementRef.current
       if (player) {
         player.currentTime = 0
-        void player.play().catch(() => {
-          // Ignore autoplay restrictions; user can press play in controls.
+        void player.play().catch((error: unknown) => {
+          console.debug('[InkWhisper:fullAudio] player:play_rejected', {
+            bookId,
+            error: error instanceof Error ? error.name : 'unknown',
+          })
         })
       }
       return
@@ -1698,9 +1885,22 @@ export function ReaderPage() {
       refreshedSignedUrlKeyRef.current = null
     }
 
+    fullAudioInFlightRef.current = true
     const controller = new AbortController()
     audioAbortRef.current = controller
+    let timedOut = false
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, FULL_AUDIO_TIMEOUT_MS)
+    const startedAt = nowMs()
+    setFullAudioElapsedSec(0)
     setRecapAudioState({ status: 'loading', recapKey })
+    console.debug('[InkWhisper:fullAudio] request:start', {
+      bookId,
+      forceRefresh,
+      textChars: data.narration_text.length,
+    })
 
     try {
       const result = await generateFullBookRecapAudio(
@@ -1709,8 +1909,22 @@ export function ReaderPage() {
         controller.signal,
       )
       if (!mountedRef.current || controller.signal.aborted) {
+        console.debug('[InkWhisper:fullAudio] request:ignored_after_abort', {
+          bookId,
+          elapsedMs: elapsedMsSince(startedAt),
+        })
         return
       }
+      console.debug('[InkWhisper:fullAudio] request:ok', {
+        bookId,
+        elapsedMs: elapsedMsSince(startedAt),
+        cached: result.cached,
+        contentType: result.content_type,
+        sizeBytes: result.size_bytes,
+        expiresIn: result.expires_in,
+        expiresAt: result.expires_at,
+        url: summarizeAudioUrl(result.audio_url),
+      })
       setRecapAudioState({
         status: 'ready',
         recapKey,
@@ -1719,13 +1933,37 @@ export function ReaderPage() {
         expiresAt: result.expires_at,
       })
     } catch (error: unknown) {
+      if (!mountedRef.current) {
+        return
+      }
+      if (timedOut) {
+        console.debug('[InkWhisper:fullAudio] request:timeout', {
+          bookId,
+          elapsedMs: elapsedMsSince(startedAt),
+        })
+        setRecapAudioState({
+          status: 'error',
+          recapKey,
+          message: 'Full-book audio generation timed out. Please retry.',
+        })
+        return
+      }
       if (
-        !mountedRef.current ||
         controller.signal.aborted ||
         (error instanceof DOMException && error.name === 'AbortError')
       ) {
+        console.debug('[InkWhisper:fullAudio] request:aborted', {
+          bookId,
+          elapsedMs: elapsedMsSince(startedAt),
+        })
         return
       }
+      console.debug('[InkWhisper:fullAudio] request:error', {
+        bookId,
+        elapsedMs: elapsedMsSince(startedAt),
+        status: error instanceof ApiError ? error.status : null,
+        error: error instanceof Error ? error.name : 'unknown',
+      })
       setRecapAudioState({
         status: 'error',
         recapKey,
@@ -1735,16 +1973,36 @@ export function ReaderPage() {
             : 'Failed to load full-book voice recap.',
       })
     } finally {
+      window.clearTimeout(timeoutId)
+      fullAudioInFlightRef.current = false
       if (audioAbortRef.current === controller) {
         audioAbortRef.current = null
       }
     }
   }
 
-  const handleFullAudioPlaybackError = (data: FullBookRecapResponse) => {
+  const handleFullAudioPlaybackError = (
+    data: FullBookRecapResponse,
+    audio: HTMLAudioElement,
+  ) => {
     const recapKey = `full:${bookId}:${data.generated_at}`
-    // Automatically request one fresh signed URL in case the previous link expired.
-    if (refreshedSignedUrlKeyRef.current !== recapKey) {
+    const currentExpiresAt =
+      recapAudioState.status === 'ready' && recapAudioState.recapKey === recapKey
+        ? recapAudioState.expiresAt
+        : null
+    const urlExpired = isAudioUrlExpired(currentExpiresAt)
+    const shouldAutoRefresh =
+      urlExpired && refreshedSignedUrlKeyRef.current !== recapKey
+
+    console.debug('[InkWhisper:fullAudio] player:error', {
+      bookId,
+      mediaError: describeMediaError(audio),
+      urlExpired,
+      willAutoRefresh: shouldAutoRefresh,
+    })
+
+    // Only auto-refresh a signed URL once when the link has actually expired.
+    if (shouldAutoRefresh) {
       refreshedSignedUrlKeyRef.current = recapKey
       void handleListenToFullRecap(data, true)
       return
@@ -1753,7 +2011,9 @@ export function ReaderPage() {
     setRecapAudioState({
       status: 'error',
       recapKey,
-      message: 'Audio playback failed or the playback link expired. Please retry.',
+      message: urlExpired
+        ? 'The audio playback link expired. Click Retry audio to fetch a fresh link.'
+        : 'Audio playback failed. Click Retry audio to try loading it again.',
     })
   }
 
@@ -2032,7 +2292,8 @@ export function ReaderPage() {
 
                   {fullRecapState.status === 'generating' && (
                     <p className="recap-status">
-                      Summarizing the complete book across all chapters…
+                      Loading saved recap or summarizing the complete book…
+                      {fullRecapElapsedSec > 0 ? ` (${fullRecapElapsedSec}s)` : ''}
                     </p>
                   )}
 
@@ -2087,7 +2348,9 @@ export function ReaderPage() {
                             disabled={isAudioLoading || !currentCfi}
                           >
                             {isAudioLoading
-                              ? 'Generating audio…'
+                              ? fullAudioElapsedSec > 0
+                                ? `Preparing audio… (${fullAudioElapsedSec}s)`
+                                : 'Preparing audio…'
                               : hasReadyAudio
                                 ? 'Replay full recap'
                                 : 'Listen to full recap'}
@@ -2116,7 +2379,52 @@ export function ReaderPage() {
                               controls
                               preload="metadata"
                               src={recapAudioState.audioUrl}
-                              onError={() => handleFullAudioPlaybackError(fullRecap)}
+                              onLoadStart={(event) => {
+                                console.debug('[InkWhisper:fullAudio] player:loadstart', {
+                                  bookId,
+                                  networkState: event.currentTarget.networkState,
+                                  readyState: event.currentTarget.readyState,
+                                  url: summarizeAudioUrl(recapAudioState.audioUrl),
+                                })
+                              }}
+                              onLoadedMetadata={(event) => {
+                                console.debug('[InkWhisper:fullAudio] player:loadedmetadata', {
+                                  bookId,
+                                  duration: Number.isFinite(event.currentTarget.duration)
+                                    ? event.currentTarget.duration
+                                    : null,
+                                  readyState: event.currentTarget.readyState,
+                                })
+                              }}
+                              onCanPlay={(event) => {
+                                console.debug('[InkWhisper:fullAudio] player:canplay', {
+                                  bookId,
+                                  readyState: event.currentTarget.readyState,
+                                })
+                              }}
+                              onWaiting={(event) => {
+                                console.debug('[InkWhisper:fullAudio] player:waiting', {
+                                  bookId,
+                                  networkState: event.currentTarget.networkState,
+                                  readyState: event.currentTarget.readyState,
+                                })
+                              }}
+                              onStalled={(event) => {
+                                console.debug('[InkWhisper:fullAudio] player:stalled', {
+                                  bookId,
+                                  networkState: event.currentTarget.networkState,
+                                  readyState: event.currentTarget.readyState,
+                                })
+                              }}
+                              onPlaying={() => {
+                                console.debug('[InkWhisper:fullAudio] player:playing', { bookId })
+                              }}
+                              onEnded={() => {
+                                console.debug('[InkWhisper:fullAudio] player:ended', { bookId })
+                              }}
+                              onError={(event) =>
+                                handleFullAudioPlaybackError(fullRecap, event.currentTarget)
+                              }
                               aria-label="Full book voice recap player"
                             />
                           )}

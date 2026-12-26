@@ -2,6 +2,8 @@ import hashlib
 import json
 import logging
 import posixpath
+import re
+import time
 import urllib.parse
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -94,6 +96,82 @@ def compute_recap_audio_cache_hash(
 
 def build_full_recap_audio_object_key(book_id: UUID, cache_hash: str) -> str:
     return f"books/{book_id}/recap-audio/{cache_hash}.wav"
+
+
+def compute_full_book_recap_cache_hash(
+    *,
+    book_id: UUID,
+    book_updated_at: str,
+    stored_file_path: str,
+    model: str,
+    max_tokens: int,
+    chunk_max_tokens: int,
+    chunk_char_limit: int,
+    prompt_version: str,
+) -> str:
+    """Compute a deterministic cache hash for a book's full-book text recap."""
+    canonical = json.dumps(
+        {
+            "book_id": str(book_id),
+            "book_updated_at": book_updated_at,
+            "stored_file_path": stored_file_path,
+            "model": model.strip(),
+            "max_tokens": max_tokens,
+            "chunk_max_tokens": chunk_max_tokens,
+            "chunk_char_limit": chunk_char_limit,
+            "prompt_version": prompt_version.strip(),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+
+
+def build_full_recap_text_object_key(book_id: UUID, cache_hash: str) -> str:
+    return f"books/{book_id}/recap-text/{cache_hash}.json"
+
+
+_REDACT_VALUE_RE = re.compile(
+    r"(?i)(token|apikey|api_key|authorization|bearer|signedurl|signed_url|secret)\s*[:=]\s*[^\s&\",;}]+"
+)
+_REDACT_SB_KEY_RE = re.compile(r"sb_(?:secret|publishable)_[A-Za-z0-9._-]+")
+_REDACT_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
+_MAX_DIAG_ERROR_BODY_LEN = 240
+
+
+def _sanitize_error_text(raw: str) -> str:
+    """Redact potential tokens/keys/URLs and truncate error body for safe logging."""
+    cleaned = _REDACT_SB_KEY_RE.sub("[REDACTED_KEY]", raw)
+    cleaned = _REDACT_JWT_RE.sub("[REDACTED_JWT]", cleaned)
+    cleaned = _REDACT_VALUE_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > _MAX_DIAG_ERROR_BODY_LEN:
+        return f"{cleaned[:_MAX_DIAG_ERROR_BODY_LEN]}..."
+    return cleaned
+
+
+def _sanitize_supabase_error_body(response: httpx.Response) -> str:
+    """Return a compact, secret-safe summary of a Supabase Storage error response."""
+    try:
+        body = response.json()
+    except ValueError:
+        text = getattr(response, "text", "") or ""
+        return _sanitize_error_text(text) if text else "<empty>"
+
+    if isinstance(body, dict):
+        safe_fields: dict[str, str] = {}
+        for field in ("statusCode", "error", "message", "code"):
+            value = body.get(field)
+            if value is not None:
+                safe_fields[field] = _sanitize_error_text(str(value))
+        if safe_fields:
+            return json.dumps(safe_fields, ensure_ascii=False)
+        return f"<json keys={sorted(str(k) for k in body.keys())}>"
+    return _sanitize_error_text(str(body))
+
+
+def _elapsed_ms(started_at: float) -> int:
+    return int(round((time.perf_counter() - started_at) * 1000))
 
 
 def _validate_object_key(object_key: str) -> str:
@@ -307,7 +385,9 @@ class SupabaseStorageBackend(StorageBackend):
         upsert: bool = False,
     ) -> None:
         self._require_config()
-        encoded_key = self._encode_object_key(object_key)
+        started_at = time.perf_counter()
+        validated_key = _validate_object_key(object_key)
+        encoded_key = urllib.parse.quote(validated_key, safe="/")
         encoded_bucket = urllib.parse.quote(self._bucket, safe="")
         url = f"{self._base_url}/storage/v1/object/{encoded_bucket}/{encoded_key}"
         headers = {
@@ -316,19 +396,37 @@ class SupabaseStorageBackend(StorageBackend):
             "x-upsert": "true" if upsert else "false",
         }
 
+        logger.info(
+            "Supabase Storage upload start (bucket=%s, object_key=%s, content_type=%s, size_bytes=%d, upsert=%s)",
+            self._bucket,
+            validated_key,
+            content_type,
+            len(data),
+            upsert,
+        )
+
         try:
             with httpx.Client(timeout=self._timeout) as client:
                 response = client.post(url, headers=headers, content=data)
         except httpx.TimeoutException as exc:
-            logger.warning("Supabase Storage upload timed out (bucket=%s)", self._bucket)
+            logger.warning(
+                "Supabase Storage upload timed out (bucket=%s, object_key=%s, elapsed_ms=%d, size_bytes=%d)",
+                self._bucket,
+                validated_key,
+                _elapsed_ms(started_at),
+                len(data),
+            )
             raise StorageError(
                 "Timed out while uploading book file to storage.",
                 status_code=504,
             ) from exc
         except httpx.HTTPError as exc:
             logger.warning(
-                "Supabase Storage upload transport error (%s)",
+                "Supabase Storage upload transport error (%s, bucket=%s, object_key=%s, elapsed_ms=%d)",
                 type(exc).__name__,
+                self._bucket,
+                validated_key,
+                _elapsed_ms(started_at),
             )
             raise StorageError(
                 "Failed to reach cloud file storage.",
@@ -337,9 +435,12 @@ class SupabaseStorageBackend(StorageBackend):
 
         if response.status_code in (401, 403):
             logger.warning(
-                "Supabase Storage rejected upload credentials (status=%d, bucket=%s)",
+                "Supabase Storage rejected upload credentials (status=%d, bucket=%s, object_key=%s, elapsed_ms=%d, error_body=%s)",
                 response.status_code,
                 self._bucket,
+                validated_key,
+                _elapsed_ms(started_at),
+                _sanitize_supabase_error_body(response),
             )
             raise StorageError(
                 "Cloud storage authentication failed.",
@@ -348,14 +449,26 @@ class SupabaseStorageBackend(StorageBackend):
 
         if response.status_code >= 400:
             logger.warning(
-                "Supabase Storage upload failed (status=%d, bucket=%s)",
+                "Supabase Storage upload failed (status=%d, bucket=%s, object_key=%s, elapsed_ms=%d, error_body=%s)",
                 response.status_code,
                 self._bucket,
+                validated_key,
+                _elapsed_ms(started_at),
+                _sanitize_supabase_error_body(response),
             )
             raise StorageError(
                 "Failed to save uploaded book files to cloud storage.",
                 status_code=502,
             )
+
+        logger.info(
+            "Supabase Storage upload ok (status=%d, bucket=%s, object_key=%s, size_bytes=%d, elapsed_ms=%d)",
+            response.status_code,
+            self._bucket,
+            validated_key,
+            len(data),
+            _elapsed_ms(started_at),
+        )
 
     def read_object(self, object_key: str) -> bytes:
         self._require_config()
@@ -457,7 +570,9 @@ class SupabaseStorageBackend(StorageBackend):
 
     def create_signed_url(self, object_key: str, expires_in: int) -> str:
         self._require_config()
-        encoded_key = self._encode_object_key(object_key)
+        started_at = time.perf_counter()
+        validated_key = _validate_object_key(object_key)
+        encoded_key = urllib.parse.quote(validated_key, safe="/")
         encoded_bucket = urllib.parse.quote(self._bucket, safe="")
         url = f"{self._base_url}/storage/v1/object/sign/{encoded_bucket}/{encoded_key}"
         headers = {
@@ -473,29 +588,49 @@ class SupabaseStorageBackend(StorageBackend):
                     json={"expiresIn": expires_in},
                 )
         except httpx.TimeoutException as exc:
-            logger.warning("Supabase Storage sign URL timed out (bucket=%s)", self._bucket)
+            logger.warning(
+                "Supabase Storage sign URL timed out (bucket=%s, object_key=%s, elapsed_ms=%d)",
+                self._bucket,
+                validated_key,
+                _elapsed_ms(started_at),
+            )
             raise StorageError(
                 "Timed out while creating audio playback URL.",
                 status_code=504,
             ) from exc
         except httpx.HTTPError as exc:
             logger.warning(
-                "Supabase Storage sign URL transport error (%s)",
+                "Supabase Storage sign URL transport error (%s, bucket=%s, object_key=%s, elapsed_ms=%d)",
                 type(exc).__name__,
+                self._bucket,
+                validated_key,
+                _elapsed_ms(started_at),
             )
             raise StorageError(
                 "Failed to reach cloud file storage.",
                 status_code=502,
             ) from exc
 
+        elapsed = _elapsed_ms(started_at)
         if self._is_not_found_response(response):
+            logger.info(
+                "Supabase Storage sign URL object not found (status=%d, bucket=%s, object_key=%s, elapsed_ms=%d, error_body=%s)",
+                response.status_code,
+                self._bucket,
+                validated_key,
+                elapsed,
+                _sanitize_supabase_error_body(response),
+            )
             raise StorageNotFoundError("Stored file not found.")
 
         if response.status_code in (401, 403):
             logger.warning(
-                "Supabase Storage rejected sign URL credentials (status=%d, bucket=%s)",
+                "Supabase Storage rejected sign URL credentials (status=%d, bucket=%s, object_key=%s, elapsed_ms=%d, error_body=%s)",
                 response.status_code,
                 self._bucket,
+                validated_key,
+                elapsed,
+                _sanitize_supabase_error_body(response),
             )
             raise StorageError(
                 "Cloud storage authentication failed.",
@@ -504,9 +639,12 @@ class SupabaseStorageBackend(StorageBackend):
 
         if response.status_code >= 400:
             logger.warning(
-                "Supabase Storage sign URL failed (status=%d, bucket=%s)",
+                "Supabase Storage sign URL failed (status=%d, bucket=%s, object_key=%s, elapsed_ms=%d, error_body=%s)",
                 response.status_code,
                 self._bucket,
+                validated_key,
+                elapsed,
+                _sanitize_supabase_error_body(response),
             )
             raise StorageError(
                 "Failed to create audio playback URL.",
@@ -517,16 +655,40 @@ class SupabaseStorageBackend(StorageBackend):
             body = response.json()
             raw_signed = body.get("signedURL") if isinstance(body, dict) else None
         except ValueError as exc:
+            logger.warning(
+                "Supabase Storage sign URL returned invalid JSON (status=%d, bucket=%s, object_key=%s, elapsed_ms=%d)",
+                response.status_code,
+                self._bucket,
+                validated_key,
+                elapsed,
+            )
             raise StorageError(
                 "Received an invalid response from cloud storage.",
                 status_code=502,
             ) from exc
 
         if not isinstance(raw_signed, str) or not raw_signed.strip():
+            logger.warning(
+                "Supabase Storage sign URL missing signedURL field (status=%d, bucket=%s, object_key=%s, elapsed_ms=%d, error_body=%s)",
+                response.status_code,
+                self._bucket,
+                validated_key,
+                elapsed,
+                _sanitize_supabase_error_body(response),
+            )
             raise StorageError(
                 "Cloud storage did not return a signed URL.",
                 status_code=502,
             )
+
+        logger.info(
+            "Supabase Storage sign URL ok (status=%d, bucket=%s, object_key=%s, expires_in=%d, elapsed_ms=%d, has_signed_url=True)",
+            response.status_code,
+            self._bucket,
+            validated_key,
+            expires_in,
+            elapsed,
+        )
 
         signed_path = raw_signed.strip()
         if signed_path.startswith(("http://", "https://")):

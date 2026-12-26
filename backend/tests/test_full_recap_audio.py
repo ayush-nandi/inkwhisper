@@ -368,3 +368,260 @@ def test_local_mode_caches_and_streams_full_recap_audio(tmp_path: Path) -> None:
         app.dependency_overrides.clear()
         Base.metadata.drop_all(engine)
         engine.dispose()
+
+
+def test_concurrent_tts_preserves_exact_wav_order_and_retries_transient_429(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import io
+    import struct
+    import time
+    import wave
+
+    from app.services.sarvam_tts import SarvamTtsClient
+
+    wav_chunk_1 = make_wav_bytes(frame_count=10, sample_value=111)
+    wav_chunk_2 = make_wav_bytes(frame_count=10, sample_value=222)
+    wav_chunk_3 = make_wav_bytes(frame_count=10, sample_value=333)
+    attempts = {"1": 0, "2": 0, "3": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        text = body["text"]
+        if "First sentence" in text:
+            attempts["1"] += 1
+            time.sleep(0.06)  # Finish LAST
+            wav = wav_chunk_1
+        elif "Second sentence" in text:
+            attempts["2"] += 1
+            if attempts["2"] == 1:
+                return httpx.Response(429, headers={"retry-after": "0.01"}, json={"error": "rate"})
+            time.sleep(0.02)
+            wav = wav_chunk_2
+        else:
+            attempts["3"] += 1
+            wav = wav_chunk_3  # Finish FIRST
+
+        return httpx.Response(
+            200,
+            json={"audios": [base64.b64encode(wav).decode("ascii")]},
+        )
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(
+            transport=httpx.MockTransport(handler), **kwargs
+        ),
+    )
+
+    tts = SarvamTtsClient(
+        Settings(
+            _env_file=None,
+            sarvam_api_key="unit-test-key",
+            sarvam_tts_max_chars_per_chunk=45,
+            sarvam_tts_max_chunks=5,
+            sarvam_tts_max_concurrency=3,
+            sarvam_max_retries=2,
+            sarvam_retry_backoff_seconds=0.01,
+        )
+    )
+    text = (
+        "First sentence stays in chunk one.\n\n"
+        "Second sentence stays in chunk two.\n\n"
+        "Third sentence stays in chunk three."
+    )
+    result = tts.synthesize_text(text)
+
+    assert result.chunk_count == 3
+    assert attempts["2"] == 2
+    with wave.open(io.BytesIO(result.audio_bytes), "rb") as wav_in:
+        raw_frames = wav_in.readframes(wav_in.getnframes())
+    assert len(raw_frames) == 60  # 30 frames * 2 bytes per sample
+    assert raw_frames[0:20] == bytes([111]) * 20
+    assert raw_frames[20:40] == bytes([222]) * 20
+    assert raw_frames[40:60] == bytes([333 % 256]) * 20
+
+
+def test_full_recap_audio_single_flight_deduplicates_concurrent_requests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    transport = SignedSupabaseTransport()
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(
+            transport=httpx.MockTransport(transport), **kwargs
+        ),
+    )
+
+    # Use a file-backed SQLite DB so concurrent threads do not share one connection.
+    db_file = tmp_path / "concurrent_audio.db"
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine,
+        class_=Session,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    settings = Settings(
+        _env_file=None,
+        storage_backend="supabase",
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_secret_key=TEST_SECRET_KEY,
+        supabase_storage_bucket=TEST_BUCKET,
+        supabase_signed_url_expires_seconds=900,
+        sarvam_api_key="dummy-sarvam-key",
+    )
+    tts_calls: list[str] = []
+
+    class SlowFakeTts:
+        def synthesize_text(self, text: str) -> TtsSynthesisResult:
+            tts_calls.append(text)
+            time.sleep(0.08)
+            return TtsSynthesisResult(
+                audio_bytes=make_wav_bytes(frame_count=120),
+                content_type="audio/wav",
+                chunk_count=2,
+            )
+
+    def override_get_db():
+        db = session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_sarvam_tts_client] = lambda: SlowFakeTts()
+
+    client = TestClient(app)
+    try:
+        book_id, cfi = _upload_and_complete(client, 100.0)
+        narration = "Concurrent deduplication full-book narration."
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(
+                client.post,
+                f"/api/v1/books/{book_id}/recap/full/audio",
+                json={"text": narration, "cfi": cfi},
+            )
+            f2 = pool.submit(
+                client.post,
+                f"/api/v1/books/{book_id}/recap/full/audio",
+                json={"text": narration, "cfi": cfi},
+            )
+            r1, r2 = f1.result(), f2.result()
+
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert len(tts_calls) == 1
+        assert {r1.json()["cached"], r2.json()["cached"]} == {False, True}
+    finally:
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_full_recap_audio_rejects_stale_text_when_saved_recap_exists(
+    tmp_path: Path,
+) -> None:
+    from app.api.v1.endpoints.books import clear_full_book_recap_cache
+    from app.services.sarvam import FullBookRecapResult, get_sarvam_client
+
+    clear_full_book_recap_cache()
+    engine, session_factory = _make_sqlite_session_factory()
+    settings = Settings(
+        _env_file=None,
+        storage_backend="local",
+        storage_dir=str(tmp_path),
+        sarvam_api_key="dummy-key",
+    )
+    tts_calls: list[str] = []
+
+    class FakeSarvamClient:
+        def generate_full_book_recap(self, *, text: str, title: str, author: str | None = None):
+            return FullBookRecapResult(
+                overall_story="Canonical overview.",
+                major_events=["Event one."],
+                character_development="Hero grows.",
+                themes=["Trust"],
+                ending="Peaceful ending.",
+                narration_text="Canonical full-book narration text.",
+                chunk_count=1,
+            )
+
+    class FakeTtsClient:
+        def synthesize_text(self, text: str) -> TtsSynthesisResult:
+            tts_calls.append(text)
+            return TtsSynthesisResult(
+                audio_bytes=make_wav_bytes(frame_count=100),
+                content_type="audio/wav",
+                chunk_count=1,
+            )
+
+    def override_get_db():
+        db = session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_sarvam_client] = lambda: FakeSarvamClient()
+    app.dependency_overrides[get_sarvam_tts_client] = lambda: FakeTtsClient()
+
+    client = TestClient(app)
+    try:
+        book_id, cfi = _upload_and_complete(client, 100.0)
+        recap_resp = client.post(f"/api/v1/books/{book_id}/recap/full")
+        assert recap_resp.status_code == 200
+        canonical = recap_resp.json()["narration_text"]
+
+        # Stale/different text must be rejected before calling TTS.
+        stale_resp = client.post(
+            f"/api/v1/books/{book_id}/recap/full/audio",
+            json={"text": "Outdated recap narration from an old tab.", "cfi": cfi},
+        )
+        assert stale_resp.status_code == 409
+        assert tts_calls == []
+
+        # Exact matching saved narration succeeds even after in-memory cache clear.
+        clear_full_book_recap_cache()
+        ok_resp = client.post(
+            f"/api/v1/books/{book_id}/recap/full/audio",
+            json={"text": canonical, "cfi": cfi},
+        )
+        assert ok_resp.status_code == 200
+        assert tts_calls == [canonical]
+    finally:
+        clear_full_book_recap_cache()
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_app_logger_enables_info_without_verbose_httpx_logs() -> None:
+    import logging
+
+    from app.main import _configure_app_logging
+
+    _configure_app_logging()
+    app_logger = logging.getLogger("app")
+    assert app_logger.level == logging.INFO
+    assert logging.getLogger("httpx").level != logging.INFO
+    assert logging.getLogger("httpcore").level != logging.INFO

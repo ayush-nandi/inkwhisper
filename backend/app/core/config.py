@@ -40,9 +40,13 @@ class Settings(BaseSettings):
     sarvam_timeout_seconds: float = 30.0
     sarvam_max_tokens: int = 4096
     sarvam_chunk_max_tokens: int = 4096
+    sarvam_max_retries: int = 2
+    sarvam_retry_backoff_seconds: float = 0.75
     recap_chunk_char_limit: int = 12000
     recap_max_chunks: int = 20
+    recap_llm_max_concurrency: int = 3
     full_book_max_chunks: int = 80
+    full_book_recap_prompt_version: str = "full-book-v1"
     book_completion_threshold_percent: float = 98.0
     sarvam_tts_api_url: str = "https://api.sarvam.ai/text-to-speech"
     sarvam_tts_model: str = "bulbul:v4-flash"
@@ -52,6 +56,7 @@ class Settings(BaseSettings):
     sarvam_tts_timeout_seconds: float = 45.0
     sarvam_tts_max_chars_per_chunk: int = 2400
     sarvam_tts_max_chunks: int = 8
+    sarvam_tts_max_concurrency: int = 3
 
     @property
     def storage_path(self) -> Path:
@@ -86,11 +91,19 @@ class Settings(BaseSettings):
         "sarvam_timeout_seconds",
         "sarvam_tts_timeout_seconds",
         "supabase_storage_timeout_seconds",
+        "sarvam_retry_backoff_seconds",
     )
     @classmethod
     def validate_sarvam_timeout(cls, value: float) -> float:
         if value <= 0:
-            raise ValueError("Timeout seconds must be positive")
+            raise ValueError("Timeout and backoff seconds must be positive")
+        return value
+
+    @field_validator("sarvam_max_retries")
+    @classmethod
+    def validate_non_negative_retries(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("sarvam_max_retries must be zero or positive")
         return value
 
     @field_validator(
@@ -98,9 +111,11 @@ class Settings(BaseSettings):
         "sarvam_chunk_max_tokens",
         "recap_chunk_char_limit",
         "recap_max_chunks",
+        "recap_llm_max_concurrency",
         "full_book_max_chunks",
         "sarvam_tts_max_chars_per_chunk",
         "sarvam_tts_max_chunks",
+        "sarvam_tts_max_concurrency",
         "supabase_signed_url_expires_seconds",
     )
     @classmethod

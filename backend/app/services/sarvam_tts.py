@@ -3,7 +3,9 @@ import binascii
 import io
 import logging
 import re
+import time
 import wave
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 import httpx
@@ -15,6 +17,20 @@ logger = logging.getLogger(__name__)
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|(?<=[.!?][\"'”’)\]])\s+")
 _SUPPORTED_FORMAT = "wav"
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_MAX_RETRY_AFTER_SECONDS = 5.0
+
+
+def _parse_retry_after_seconds(response: httpx.Response, fallback_seconds: float) -> float:
+    raw = response.headers.get("retry-after", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed > 0:
+                return min(parsed, _MAX_RETRY_AFTER_SECONDS)
+        except ValueError:
+            pass
+    return min(fallback_seconds, _MAX_RETRY_AFTER_SECONDS)
 
 
 class SarvamTtsError(Exception):
@@ -223,8 +239,11 @@ class SarvamTtsClient:
         self._language_code = settings.sarvam_tts_language_code.strip()
         self._output_format = settings.sarvam_tts_output_format.strip().lower()
         self._timeout = settings.sarvam_tts_timeout_seconds
+        self._max_retries = settings.sarvam_max_retries
+        self._retry_backoff_seconds = settings.sarvam_retry_backoff_seconds
         self._max_chars_per_chunk = settings.sarvam_tts_max_chars_per_chunk
         self._max_chunks = settings.sarvam_tts_max_chunks
+        self._max_concurrency = settings.sarvam_tts_max_concurrency
 
     def _synthesize_chunk(self, text: str, *, chunk_index: int, total_chunks: int) -> bytes:
         if not self._api_key:
@@ -246,31 +265,82 @@ class SarvamTtsClient:
             "output_audio_codec": self._output_format,
         }
 
-        try:
-            with httpx.Client(timeout=self._timeout) as client:
-                response = client.post(self._api_url, headers=headers, json=payload)
-        except httpx.TimeoutException as exc:
-            logger.warning(
-                "Sarvam TTS request timed out (chunk=%d/%d, model=%s)",
-                chunk_index,
-                total_chunks,
-                self._model,
-            )
-            raise SarvamTtsError(
-                "Voice recap generation timed out while contacting Sarvam TTS.",
-                status_code=504,
-            ) from exc
-        except httpx.HTTPError as exc:
-            logger.warning(
-                "Sarvam TTS transport error (chunk=%d/%d, error=%s)",
-                chunk_index,
-                total_chunks,
-                type(exc).__name__,
-            )
-            raise SarvamTtsError(
-                "Failed to reach Sarvam TTS service.",
-                status_code=502,
-            ) from exc
+        response: httpx.Response | None = None
+        elapsed_ms = 0
+        total_attempts = self._max_retries + 1
+
+        for attempt in range(total_attempts):
+            started_at = time.perf_counter()
+            try:
+                with httpx.Client(timeout=self._timeout) as client:
+                    response = client.post(self._api_url, headers=headers, json=payload)
+            except httpx.TimeoutException as exc:
+                elapsed_ms = int(round((time.perf_counter() - started_at) * 1000))
+                can_retry = attempt < self._max_retries
+                logger.warning(
+                    "Sarvam TTS request timed out (chunk=%d/%d, model=%s, attempt=%d/%d, elapsed_ms=%d, will_retry=%s)",
+                    chunk_index,
+                    total_chunks,
+                    self._model,
+                    attempt + 1,
+                    total_attempts,
+                    elapsed_ms,
+                    can_retry,
+                )
+                if can_retry:
+                    time.sleep(
+                        min(self._retry_backoff_seconds * (2**attempt), _MAX_RETRY_AFTER_SECONDS)
+                    )
+                    continue
+                raise SarvamTtsError(
+                    "Voice recap generation timed out while contacting Sarvam TTS.",
+                    status_code=504,
+                ) from exc
+            except httpx.HTTPError as exc:
+                elapsed_ms = int(round((time.perf_counter() - started_at) * 1000))
+                can_retry = attempt < self._max_retries
+                logger.warning(
+                    "Sarvam TTS transport error (chunk=%d/%d, error=%s, attempt=%d/%d, elapsed_ms=%d, will_retry=%s)",
+                    chunk_index,
+                    total_chunks,
+                    type(exc).__name__,
+                    attempt + 1,
+                    total_attempts,
+                    elapsed_ms,
+                    can_retry,
+                )
+                if can_retry:
+                    time.sleep(
+                        min(self._retry_backoff_seconds * (2**attempt), _MAX_RETRY_AFTER_SECONDS)
+                    )
+                    continue
+                raise SarvamTtsError(
+                    "Failed to reach Sarvam TTS service.",
+                    status_code=502,
+                ) from exc
+
+            elapsed_ms = int(round((time.perf_counter() - started_at) * 1000))
+            if response.status_code in _TRANSIENT_HTTP_STATUSES and attempt < self._max_retries:
+                wait_s = _parse_retry_after_seconds(
+                    response,
+                    self._retry_backoff_seconds * (2**attempt),
+                )
+                logger.warning(
+                    "Sarvam TTS transient error status=%d (chunk=%d/%d, model=%s, attempt=%d/%d, elapsed_ms=%d, retry_in_s=%.2f)",
+                    response.status_code,
+                    chunk_index,
+                    total_chunks,
+                    self._model,
+                    attempt + 1,
+                    total_attempts,
+                    elapsed_ms,
+                    wait_s,
+                )
+                time.sleep(wait_s)
+                continue
+            break
+
+        assert response is not None
 
         if response.status_code in (401, 403):
             logger.warning(
@@ -282,6 +352,18 @@ class SarvamTtsClient:
             raise SarvamTtsError(
                 "Sarvam TTS authentication failed. Check SARVAM_API_KEY.",
                 status_code=502,
+            )
+
+        if response.status_code == 429:
+            logger.warning(
+                "Sarvam TTS rate limit persisted after retries (status=429, chunk=%d/%d, attempts=%d)",
+                chunk_index,
+                total_chunks,
+                total_attempts,
+            )
+            raise SarvamTtsError(
+                "Sarvam TTS is temporarily rate limited. Please retry in a moment.",
+                status_code=429,
             )
 
         if response.status_code >= 400:
@@ -346,7 +428,7 @@ class SarvamTtsClient:
 
         logger.info(
             "Sarvam TTS synthesized chunk (status=%d, model=%s, speaker=%s, "
-            "language=%s, chunk=%d/%d, char_count=%d, audio_bytes=%d)",
+            "language=%s, chunk=%d/%d, char_count=%d, audio_bytes=%d, elapsed_ms=%d)",
             response.status_code,
             self._model,
             self._speaker,
@@ -355,11 +437,13 @@ class SarvamTtsClient:
             total_chunks,
             len(text),
             len(audio_bytes),
+            elapsed_ms,
         )
         return audio_bytes
 
     def synthesize_text(self, text: str) -> TtsSynthesisResult:
         """Synthesize text into playable WAV audio, chunking safely if needed."""
+        started_at = time.perf_counter()
         if self._output_format != _SUPPORTED_FORMAT:
             raise SarvamTtsError(
                 f"Unsupported TTS output format '{self._output_format}'. Only 'wav' is supported.",
@@ -381,17 +465,46 @@ class SarvamTtsClient:
             )
 
         total_chunks = len(chunks)
-        wav_chunks: list[bytes] = []
-        for index, chunk in enumerate(chunks, start=1):
-            wav_chunks.append(
+        workers = max(1, min(self._max_concurrency, total_chunks))
+        if workers == 1 or total_chunks == 1:
+            wav_chunks = [
                 self._synthesize_chunk(
                     chunk,
                     chunk_index=index,
                     total_chunks=total_chunks,
                 )
-            )
+                for index, chunk in enumerate(chunks, start=1)
+            ]
+        else:
+            ordered_chunks: list[bytes | None] = [None] * total_chunks
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                future_to_idx = {
+                    executor.submit(
+                        self._synthesize_chunk,
+                        chunk,
+                        chunk_index=idx + 1,
+                        total_chunks=total_chunks,
+                    ): idx
+                    for idx, chunk in enumerate(chunks)
+                }
+                try:
+                    for future in as_completed(future_to_idx):
+                        idx = future_to_idx[future]
+                        ordered_chunks[idx] = future.result()
+                except Exception:
+                    for future in future_to_idx:
+                        future.cancel()
+                    raise
+            wav_chunks = [chunk for chunk in ordered_chunks if chunk is not None]
 
         combined_audio = combine_wav_audio(wav_chunks)
+        logger.info(
+            "Sarvam TTS synthesis complete (model=%s, chunk_count=%d, audio_bytes=%d, total_ms=%d)",
+            self._model,
+            total_chunks,
+            len(combined_audio),
+            int(round((time.perf_counter() - started_at) * 1000)),
+        )
         return TtsSynthesisResult(
             audio_bytes=combined_audio,
             content_type="audio/wav",

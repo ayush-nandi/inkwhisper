@@ -1,7 +1,11 @@
 import json
 import logging
 import re
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from typing import TypeVar
 
 import httpx
 from fastapi import Depends
@@ -11,6 +15,55 @@ from app.core.config import Settings, get_settings
 logger = logging.getLogger(__name__)
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_MAX_RETRY_AFTER_SECONDS = 5.0
+
+_T = TypeVar("_T")
+
+
+def _parse_retry_after_seconds(response: httpx.Response, fallback_seconds: float) -> float:
+    raw = response.headers.get("retry-after", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed > 0:
+                return min(parsed, _MAX_RETRY_AFTER_SECONDS)
+        except ValueError:
+            pass
+    return min(fallback_seconds, _MAX_RETRY_AFTER_SECONDS)
+
+
+def _run_ordered_tasks(
+    count: int,
+    worker: Callable[[int], _T],
+    *,
+    max_concurrency: int,
+) -> list[_T]:
+    """Run indexed tasks with bounded concurrency, preserving exact input order.
+
+    Cancels pending futures on first error so partial results are never returned.
+    """
+    if count <= 0:
+        return []
+    workers = max(1, min(max_concurrency, count))
+    if workers == 1 or count == 1:
+        return [worker(index) for index in range(count)]
+
+    results: list[_T | None] = [None] * count
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        future_to_index = {
+            executor.submit(worker, index): index for index in range(count)
+        }
+        try:
+            for future in as_completed(future_to_index):
+                index = future_to_index[future]
+                results[index] = future.result()
+        except Exception:
+            for future in future_to_index:
+                future.cancel()
+            raise
+
+    return [item for item in results if item is not None]
 
 FULL_BOOK_CHUNK_SYSTEM_PROMPT = (
     "You are InkWhisper, a literary assistant summarizing one ordered section "
@@ -184,6 +237,10 @@ def _parse_full_book_response(raw_text: str, *, title: str) -> FullBookRecapResu
             )
 
     # Graceful fallback: return model prose intact inside overall_story without dropping content.
+    logger.warning(
+        "Full-book recap response was not valid structured JSON; using plain-prose fallback (response_chars=%d)",
+        len(cleaned),
+    )
     return FullBookRecapResult(
         overall_story=cleaned,
         major_events=[],
@@ -271,8 +328,11 @@ class SarvamClient:
         self._timeout = settings.sarvam_timeout_seconds
         self._max_tokens = settings.sarvam_max_tokens
         self._chunk_max_tokens = settings.sarvam_chunk_max_tokens
+        self._max_retries = settings.sarvam_max_retries
+        self._retry_backoff_seconds = settings.sarvam_retry_backoff_seconds
         self._chunk_char_limit = settings.recap_chunk_char_limit
         self._max_chunks = settings.recap_max_chunks
+        self._llm_max_concurrency = settings.recap_llm_max_concurrency
         self._full_book_max_chunks = settings.full_book_max_chunks
 
     def _call_chat_completion(
@@ -304,27 +364,94 @@ class SarvamClient:
             "reasoning_effort": "none",
         }
 
-        try:
-            with httpx.Client(timeout=self._timeout) as client:
-                response = client.post(self._api_url, headers=headers, json=payload)
-        except httpx.TimeoutException as exc:
-            logger.warning("Sarvam AI request timed out")
-            raise SarvamServiceError(
-                "Recap generation timed out while contacting Sarvam AI.",
-                status_code=504,
-            ) from exc
-        except httpx.HTTPError as exc:
-            logger.warning("Sarvam AI transport error: %s", type(exc).__name__)
-            raise SarvamServiceError(
-                "Failed to reach Sarvam AI service.",
-                status_code=502,
-            ) from exc
+        response: httpx.Response | None = None
+        elapsed_ms = 0
+        total_attempts = self._max_retries + 1
+
+        for attempt in range(total_attempts):
+            started_at = time.perf_counter()
+            try:
+                with httpx.Client(timeout=self._timeout) as client:
+                    response = client.post(self._api_url, headers=headers, json=payload)
+            except httpx.TimeoutException as exc:
+                elapsed_ms = int(round((time.perf_counter() - started_at) * 1000))
+                can_retry = attempt < self._max_retries
+                logger.warning(
+                    "Sarvam AI request timed out (model=%s, attempt=%d/%d, elapsed_ms=%d, will_retry=%s)",
+                    self._model,
+                    attempt + 1,
+                    total_attempts,
+                    elapsed_ms,
+                    can_retry,
+                )
+                if can_retry:
+                    time.sleep(
+                        min(self._retry_backoff_seconds * (2**attempt), _MAX_RETRY_AFTER_SECONDS)
+                    )
+                    continue
+                raise SarvamServiceError(
+                    "Recap generation timed out while contacting Sarvam AI.",
+                    status_code=504,
+                ) from exc
+            except httpx.HTTPError as exc:
+                elapsed_ms = int(round((time.perf_counter() - started_at) * 1000))
+                can_retry = attempt < self._max_retries
+                logger.warning(
+                    "Sarvam AI transport error: %s (model=%s, attempt=%d/%d, elapsed_ms=%d, will_retry=%s)",
+                    type(exc).__name__,
+                    self._model,
+                    attempt + 1,
+                    total_attempts,
+                    elapsed_ms,
+                    can_retry,
+                )
+                if can_retry:
+                    time.sleep(
+                        min(self._retry_backoff_seconds * (2**attempt), _MAX_RETRY_AFTER_SECONDS)
+                    )
+                    continue
+                raise SarvamServiceError(
+                    "Failed to reach Sarvam AI service.",
+                    status_code=502,
+                ) from exc
+
+            elapsed_ms = int(round((time.perf_counter() - started_at) * 1000))
+            if response.status_code in _TRANSIENT_HTTP_STATUSES and attempt < self._max_retries:
+                wait_s = _parse_retry_after_seconds(
+                    response,
+                    self._retry_backoff_seconds * (2**attempt),
+                )
+                logger.warning(
+                    "Sarvam AI transient error status=%d (model=%s, attempt=%d/%d, elapsed_ms=%d, retry_in_s=%.2f)",
+                    response.status_code,
+                    self._model,
+                    attempt + 1,
+                    total_attempts,
+                    elapsed_ms,
+                    wait_s,
+                )
+                time.sleep(wait_s)
+                continue
+            break
+
+        assert response is not None
 
         if response.status_code in (401, 403):
             logger.warning("Sarvam AI rejected credentials (status=%d)", response.status_code)
             raise SarvamServiceError(
                 "Sarvam AI authentication failed. Check SARVAM_API_KEY.",
                 status_code=502,
+            )
+
+        if response.status_code == 429:
+            logger.warning(
+                "Sarvam AI rate limit persisted after retries (status=429, model=%s, attempts=%d)",
+                self._model,
+                total_attempts,
+            )
+            raise SarvamServiceError(
+                "Sarvam AI is temporarily rate limited. Please retry in a moment.",
+                status_code=429,
             )
 
         if response.status_code >= 400:
@@ -394,7 +521,7 @@ class SarvamClient:
 
         logger.info(
             "Sarvam AI completion metadata (status=%d, model=%s, finish_reason=%s, "
-            "prompt_tokens=%s, completion_tokens=%s, reasoning_tokens=%s, has_content=%s)",
+            "prompt_tokens=%s, completion_tokens=%s, reasoning_tokens=%s, has_content=%s, elapsed_ms=%d)",
             response.status_code,
             response_model,
             finish_reason_label,
@@ -402,6 +529,7 @@ class SarvamClient:
             completion_tokens_label,
             reasoning_tokens_label,
             has_content,
+            elapsed_ms,
         )
 
         if finish_reason == "length":
@@ -602,13 +730,13 @@ class SarvamClient:
                 chunk_count=1,
             )
 
-        summaries: list[str] = []
-        for index, chunk in enumerate(chunks, start=1):
+        def summarize_chunk(zero_index: int) -> str:
+            index = zero_index + 1
             user_content = (
                 f"{metadata_header}\n"
                 f"Section: {index} of {total_chunks}\n\n"
                 "<book_excerpt>\n"
-                f"{chunk}\n"
+                f"{chunks[zero_index]}\n"
                 "</book_excerpt>\n\n"
                 "Summarize this section thoroughly in reading order."
             )
@@ -617,7 +745,13 @@ class SarvamClient:
                 user_content=user_content,
                 max_tokens=self._chunk_max_tokens,
             )
-            summaries.append(f"Section {index}: {summary}")
+            return f"Section {index}: {summary}"
+
+        summaries = _run_ordered_tasks(
+            total_chunks,
+            summarize_chunk,
+            max_concurrency=self._llm_max_concurrency,
+        )
 
         combined = "\n\n".join(summaries)
         reduction_guard = 0
@@ -626,23 +760,30 @@ class SarvamClient:
             summary_chunks = split_text_into_chunks(combined, self._chunk_char_limit)
             if len(summary_chunks) <= 1:
                 break
-            next_summaries: list[str] = []
-            for idx, group in enumerate(summary_chunks, start=1):
+            total_groups = len(summary_chunks)
+
+            def condense_group(zero_index: int) -> str:
+                idx = zero_index + 1
                 user_content = (
                     f"{metadata_header}\n"
-                    f"Summary Group: {idx} of {len(summary_chunks)}\n\n"
+                    f"Summary Group: {idx} of {total_groups}\n\n"
                     "<section_summaries>\n"
-                    f"{group}\n"
+                    f"{summary_chunks[zero_index]}\n"
                     "</section_summaries>\n\n"
                     "Condense these ordered section summaries without losing major events, "
                     "character arcs, themes, or ending details."
                 )
-                condensed = self._call_chat_completion(
+                return self._call_chat_completion(
                     system_prompt=FULL_BOOK_CHUNK_SYSTEM_PROMPT,
                     user_content=user_content,
                     max_tokens=self._chunk_max_tokens,
                 )
-                next_summaries.append(condensed)
+
+            next_summaries = _run_ordered_tasks(
+                total_groups,
+                condense_group,
+                max_concurrency=self._llm_max_concurrency,
+            )
             combined = "\n\n".join(next_summaries)
 
         synthesis_user_content = (

@@ -63,10 +63,10 @@ def build_empty_readable_epub() -> bytes:
 @pytest.fixture
 def full_recap_env(tmp_path: Path):
     clear_full_book_recap_cache()
+    db_file = tmp_path / "dedup.db"
     engine = create_engine(
-        "sqlite://",
+        f"sqlite:///{db_file}",
         connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(
@@ -334,10 +334,19 @@ def test_sarvam_full_book_chunking_aggregation_and_json_parsing(
     assert calls[-1]["max_tokens"] == 4096
     assert all(call["max_tokens"] == 3000 for call in calls[:-1])
 
-    # Confirm all three sections were summarized in exact reading order.
-    chunk_prompts = "\n".join(c["messages"][1]["content"] for c in calls[:3])
-    assert chunk_prompts.index("CH1_START") < chunk_prompts.index("CH2_MID")
-    assert chunk_prompts.index("CH2_MID") < chunk_prompts.index("CH3_END")
+    # Confirm all three sections were summarized and passed in exact reading order.
+    chunk_calls = [
+        c["messages"][1]["content"]
+        for c in calls
+        if "Section:" in c["messages"][1]["content"]
+    ]
+    assert len(chunk_calls) == 3
+    by_section = {
+        int(msg.split("Section: ")[1].split(" of ")[0]): msg for msg in chunk_calls
+    }
+    assert "CH1_START" in by_section[1]
+    assert "CH2_MID" in by_section[2]
+    assert "CH3_END" in by_section[3]
 
 
 def test_sarvam_full_book_rejects_excessive_chunks_and_falls_back_on_plain_prose(
@@ -385,3 +394,359 @@ def test_sarvam_full_book_rejects_excessive_chunks_and_falls_back_on_plain_prose
     assert fallback.overall_story == "A plain prose recap of the entire story."
     assert fallback.narration_text == "A plain prose recap of the entire story."
     assert fallback.chunk_count == 1
+
+
+def test_full_book_recap_persistent_cache_survives_restart(tmp_path: Path) -> None:
+    clear_full_book_recap_cache()
+    db_file = tmp_path / "dedup.db"
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine,
+        class_=Session,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    settings = Settings(
+        _env_file=None,
+        storage_backend="local",
+        storage_dir=str(tmp_path),
+        sarvam_api_key="dummy-key",
+    )
+    llm_calls = 0
+
+    class CountingSarvamClient:
+        def generate_full_book_recap(
+            self, *, text: str, title: str, author: str | None = None
+        ) -> FullBookRecapResult:
+            nonlocal llm_calls
+            llm_calls += 1
+            return FullBookRecapResult(
+                overall_story="Saved across restarts.",
+                major_events=["Event A", "Event B"],
+                character_development="Clear growth.",
+                themes=["Persistence"],
+                ending="Satisfying finale.",
+                narration_text="Saved across restarts narration.",
+                chunk_count=3,
+            )
+
+    def override_get_db():
+        db = session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_sarvam_client] = lambda: CountingSarvamClient()
+
+    client = TestClient(app)
+    try:
+        upload = client.post(
+            "/api/v1/books",
+            files={
+                "file": (
+                    "persist.epub",
+                    build_multi_chapter_epub(),
+                    "application/epub+zip",
+                )
+            },
+        )
+        book_id = upload.json()["id"]
+        client.put(
+            f"/api/v1/books/{book_id}/progress",
+            json={
+                "cfi": "epubcfi(/6/10!/4/2/1:10)",
+                "chapter_href": "ch3.xhtml",
+                "progress_percent": 100.0,
+            },
+        )
+
+        # Before generation, GET returns 404 without calling LLM.
+        before = client.get(f"/api/v1/books/{book_id}/recap/full")
+        assert before.status_code == 404
+        assert llm_calls == 0
+
+        # First POST generates and persists JSON cache.
+        first = client.post(f"/api/v1/books/{book_id}/recap/full")
+        assert first.status_code == 200
+        assert first.json()["cached"] is False
+        assert llm_calls == 1
+
+        # Simulate backend restart / Vercel cold start by clearing in-memory cache.
+        clear_full_book_recap_cache()
+
+        # GET loads from persistent storage cache with zero LLM calls.
+        reopened = client.get(f"/api/v1/books/{book_id}/recap/full")
+        assert reopened.status_code == 200
+        assert reopened.json()["cached"] is True
+        assert reopened.json()["overall_story"] == "Saved across restarts."
+        assert llm_calls == 1
+
+        # POST after cold start also hits persistent cache with zero LLM calls.
+        clear_full_book_recap_cache()
+        second = client.post(f"/api/v1/books/{book_id}/recap/full")
+        assert second.status_code == 200
+        assert second.json()["cached"] is True
+        assert second.json()["narration_text"] == "Saved across restarts narration."
+        assert llm_calls == 1
+    finally:
+        clear_full_book_recap_cache()
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_full_book_concurrent_chunks_preserve_exact_order_and_retry_429(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    synthesis_input_holder: list[str] = []
+    attempts_by_section: dict[str, int] = {}
+
+    def fake_post(self, url, headers=None, json=None):
+        user_msg = json["messages"][1]["content"]
+        if "structured JSON" in user_msg:
+            synthesis_input_holder.append(user_msg)
+            content = '{"overall_story":"Ordered.","major_events":["One"],"character_development":"Steady.","themes":["Order"],"ending":"Done."}'
+        elif "Condense" in user_msg:
+            content = "CONDENSED"
+        else:
+            section_marker = user_msg.split("Section: ")[1].split(" of ")[0]
+            attempts_by_section[section_marker] = attempts_by_section.get(section_marker, 0) + 1
+            # Simulate out-of-order completion AND one transient 429 on section 2.
+            if section_marker == "2" and attempts_by_section["2"] == 1:
+                resp_429 = MagicMock()
+                resp_429.status_code = 429
+                resp_429.headers = {"retry-after": "0.01"}
+                return resp_429
+            if section_marker == "1":
+                time.sleep(0.06)
+            elif section_marker == "2":
+                time.sleep(0.03)
+            content = f"SUMMARY_{section_marker}"
+
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": content},
+                }
+            ]
+        }
+        return resp
+
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+    client = SarvamClient(
+        Settings(
+            _env_file=None,
+            sarvam_api_key="unit-test-key",
+            recap_chunk_char_limit=80,
+            recap_llm_max_concurrency=3,
+            sarvam_max_retries=2,
+            sarvam_retry_backoff_seconds=0.01,
+            full_book_max_chunks=10,
+        )
+    )
+    text = (
+        "CHUNK_ONE alpha beta gamma delta epsilon zeta eta theta iota.\n\n"
+        "CHUNK_TWO kappa lambda mu nu xi omicron pi rho sigma tau upsilon.\n\n"
+        "CHUNK_THREE phi chi psi omega alpha beta gamma delta epsilon zeta."
+    )
+    result = client.generate_full_book_recap(text=text, title="Ordered Book")
+    assert result.chunk_count == 3
+    assert attempts_by_section["2"] == 2
+    assert len(synthesis_input_holder) == 1
+    combined = synthesis_input_holder[0]
+    assert combined.index("Section 1: SUMMARY_1") < combined.index("Section 2: SUMMARY_2")
+    assert combined.index("Section 2: SUMMARY_2") < combined.index("Section 3: SUMMARY_3")
+
+
+def test_full_book_rate_limit_exhausted_returns_429_and_never_caches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_full_book_recap_cache()
+    db_file = tmp_path / "dedup.db"
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine,
+        class_=Session,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    settings = Settings(
+        _env_file=None,
+        storage_backend="local",
+        storage_dir=str(tmp_path),
+        sarvam_api_key="dummy-key",
+        sarvam_max_retries=1,
+        sarvam_retry_backoff_seconds=0.01,
+    )
+
+    real_post = httpx.Client.post
+
+    def always_429(self, url, *args, **kwargs):
+        if "sarvam.ai" not in str(url):
+            return real_post(self, url, *args, **kwargs)
+        resp = MagicMock()
+        resp.status_code = 429
+        resp.headers = {"retry-after": "0.01"}
+        return resp
+
+    def override_get_db():
+        db = session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_settings] = lambda: settings
+
+    client = TestClient(app)
+    try:
+        upload = client.post(
+            "/api/v1/books",
+            files={
+                "file": (
+                    "ratelimit.epub",
+                    build_multi_chapter_epub(),
+                    "application/epub+zip",
+                )
+            },
+        )
+        book_id = upload.json()["id"]
+        client.put(
+            f"/api/v1/books/{book_id}/progress",
+            json={
+                "cfi": "epubcfi(/6/10!/4/2/1:10)",
+                "chapter_href": "ch3.xhtml",
+                "progress_percent": 100.0,
+            },
+        )
+
+        # Patch only Sarvam POST calls after TestClient setup requests finish.
+        monkeypatch.setattr(httpx.Client, "post", always_429)
+        resp = client.post(f"/api/v1/books/{book_id}/recap/full")
+        assert resp.status_code == 429
+        assert "rate limit" in resp.json()["detail"].lower()
+
+        # Verify nothing was cached in memory or on disk.
+        assert client.get(f"/api/v1/books/{book_id}/recap/full").status_code == 404
+    finally:
+        clear_full_book_recap_cache()
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_full_book_recap_single_flight_deduplicates_concurrent_requests(
+    tmp_path: Path,
+) -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    clear_full_book_recap_cache()
+    db_file = tmp_path / "dedup.db"
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine,
+        class_=Session,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    settings = Settings(
+        _env_file=None,
+        storage_backend="local",
+        storage_dir=str(tmp_path),
+        sarvam_api_key="dummy-key",
+    )
+    call_count = 0
+    count_lock = threading.Lock()
+
+    class SlowSarvamClient:
+        def generate_full_book_recap(
+            self, *, text: str, title: str, author: str | None = None
+        ) -> FullBookRecapResult:
+            nonlocal call_count
+            with count_lock:
+                call_count += 1
+            time.sleep(0.08)
+            return FullBookRecapResult(
+                overall_story="Deduplicated result.",
+                major_events=["Once"],
+                character_development="Consistent.",
+                themes=["Efficiency"],
+                ending="Done.",
+                narration_text="Deduplicated narration.",
+                chunk_count=1,
+            )
+
+    def override_get_db():
+        db = session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_sarvam_client] = lambda: SlowSarvamClient()
+
+    client = TestClient(app)
+    try:
+        upload = client.post(
+            "/api/v1/books",
+            files={
+                "file": (
+                    "dedup.epub",
+                    build_multi_chapter_epub(),
+                    "application/epub+zip",
+                )
+            },
+        )
+        book_id = upload.json()["id"]
+        client.put(
+            f"/api/v1/books/{book_id}/progress",
+            json={
+                "cfi": "epubcfi(/6/10!/4/2/1:10)",
+                "chapter_href": "ch3.xhtml",
+                "progress_percent": 100.0,
+            },
+        )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(client.post, f"/api/v1/books/{book_id}/recap/full")
+            f2 = pool.submit(client.post, f"/api/v1/books/{book_id}/recap/full")
+            r1, r2 = f1.result(), f2.result()
+
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert call_count == 1
+        assert {r1.json()["cached"], r2.json()["cached"]} == {False, True}
+    finally:
+        clear_full_book_recap_cache()
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(engine)
+        engine.dispose()

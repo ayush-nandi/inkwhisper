@@ -1,5 +1,6 @@
 import logging
 import re
+import time
 import uuid
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -51,6 +52,8 @@ from app.services.storage import (
     StorageError,
     StorageNotFoundError,
     build_full_recap_audio_object_key,
+    build_full_recap_text_object_key,
+    compute_full_book_recap_cache_hash,
     compute_recap_audio_cache_hash,
     content_type_for_extension,
     get_storage_backend,
@@ -64,11 +67,103 @@ router = APIRouter(prefix="/books", tags=["books"])
 
 UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 FULL_BOOK_CACHE_MAX_ENTRIES = 32
+_INFLIGHT_LOCKS_MAX_ENTRIES = 128
 
 _full_book_cache_lock = Lock()
-_full_book_recap_cache: OrderedDict[tuple[str, str, str], FullBookRecapResponse] = (
-    OrderedDict()
-)
+_full_book_recap_cache: OrderedDict[str, FullBookRecapResponse] = OrderedDict()
+
+_inflight_locks_guard = Lock()
+_inflight_locks: OrderedDict[str, Lock] = OrderedDict()
+
+
+def _get_inflight_lock(key: str) -> Lock:
+    """Return a per-key lock to deduplicate concurrent generation in-process."""
+    with _inflight_locks_guard:
+        lock = _inflight_locks.get(key)
+        if lock is None:
+            lock = Lock()
+            _inflight_locks[key] = lock
+            while len(_inflight_locks) > _INFLIGHT_LOCKS_MAX_ENTRIES:
+                _inflight_locks.popitem(last=False)
+        else:
+            _inflight_locks.move_to_end(key)
+        return lock
+
+
+def _read_cached_full_book_recap(
+    storage: StorageBackend,
+    object_key: str,
+) -> FullBookRecapResponse | None:
+    """Load a persisted full-book recap JSON from storage, returning None if absent or invalid."""
+    try:
+        raw = storage.read_object(object_key)
+    except StorageNotFoundError:
+        return None
+    except StorageError as exc:
+        logger.warning(
+            "Failed to read cached full-book recap (object_key=%s, status=%d)",
+            object_key,
+            exc.status_code,
+        )
+        return None
+
+    try:
+        return FullBookRecapResponse.model_validate_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        logger.warning(
+            "Ignoring corrupt cached full-book recap JSON (object_key=%s)",
+            object_key,
+        )
+        return None
+
+
+def _write_cached_full_book_recap(
+    storage: StorageBackend,
+    object_key: str,
+    response: FullBookRecapResponse,
+) -> bool:
+    """Persist a completed full-book recap JSON to storage; returns True on success."""
+    try:
+        payload = response.model_copy(update={"cached": False}).model_dump_json().encode("utf-8")
+        storage.put_object(object_key, payload, "application/json", upsert=True)
+        return True
+    except StorageError as exc:
+        logger.warning(
+            "Failed to persist full-book recap cache (object_key=%s, status=%d)",
+            object_key,
+            exc.status_code,
+        )
+        return False
+
+
+def _full_book_cache_identity(book: Book, settings: Settings) -> tuple[str, str]:
+    cache_hash = compute_full_book_recap_cache_hash(
+        book_id=book.id,
+        book_updated_at=book.updated_at.isoformat(),
+        stored_file_path=book.stored_file_path,
+        model=settings.sarvam_model,
+        max_tokens=settings.sarvam_max_tokens,
+        chunk_max_tokens=settings.sarvam_chunk_max_tokens,
+        chunk_char_limit=settings.recap_chunk_char_limit,
+        prompt_version=settings.full_book_recap_prompt_version,
+    )
+    return cache_hash, build_full_recap_text_object_key(book.id, cache_hash)
+
+
+def _store_memory_full_book_cache(cache_hash: str, response: FullBookRecapResponse) -> None:
+    with _full_book_cache_lock:
+        _full_book_recap_cache[cache_hash] = response
+        _full_book_recap_cache.move_to_end(cache_hash)
+        while len(_full_book_recap_cache) > FULL_BOOK_CACHE_MAX_ENTRIES:
+            _full_book_recap_cache.popitem(last=False)
+
+
+def _get_memory_full_book_cache(cache_hash: str) -> FullBookRecapResponse | None:
+    with _full_book_cache_lock:
+        cached_response = _full_book_recap_cache.get(cache_hash)
+        if cached_response is not None:
+            _full_book_recap_cache.move_to_end(cache_hash)
+        return cached_response
 
 
 def clear_full_book_recap_cache() -> None:
@@ -429,6 +524,37 @@ def create_recap_audio(
     )
 
 
+@router.get("/{book_id}/recap/full", response_model=FullBookRecapResponse)
+def get_cached_full_book_recap(
+    book_id: UUID,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
+) -> FullBookRecapResponse:
+    """Return an existing cached full-book recap without invoking Sarvam AI."""
+    book = db.get(Book, book_id)
+    if book is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book not found.",
+        )
+
+    cache_hash, recap_object_key = _full_book_cache_identity(book, settings)
+    mem_cached = _get_memory_full_book_cache(cache_hash)
+    if mem_cached is not None:
+        return mem_cached.model_copy(update={"cached": True})
+
+    persisted = _read_cached_full_book_recap(storage, recap_object_key)
+    if persisted is not None:
+        _store_memory_full_book_cache(cache_hash, persisted)
+        return persisted.model_copy(update={"cached": True})
+
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="No saved full-book recap found for this book.",
+    )
+
+
 @router.post("/{book_id}/recap/full", response_model=FullBookRecapResponse)
 def create_full_book_recap(
     book_id: UUID,
@@ -438,8 +564,21 @@ def create_full_book_recap(
     sarvam_client: SarvamClient = Depends(get_sarvam_client),
 ) -> FullBookRecapResponse:
     """Generate a structured full-book recap once a book is marked completed."""
+    request_started_at = time.perf_counter()
+    logger.info(
+        "Full-book recap request start (book_id=%s, model=%s, storage_backend=%s)",
+        book_id,
+        settings.sarvam_model,
+        settings.storage_backend,
+    )
+
     book = db.get(Book, book_id)
     if book is None:
+        logger.info(
+            "Full-book recap request aborted: book not found (book_id=%s, total_ms=%d)",
+            book_id,
+            int(round((time.perf_counter() - request_started_at) * 1000)),
+        )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Book not found.",
@@ -448,6 +587,11 @@ def create_full_book_recap(
     statement = select(ReadingProgress).where(ReadingProgress.book_id == book_id)
     progress = db.scalar(statement)
     if progress is None or not progress.cfi.strip():
+        logger.info(
+            "Full-book recap request aborted: no progress (book_id=%s, total_ms=%d)",
+            book_id,
+            int(round((time.perf_counter() - request_started_at) * 1000)),
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Complete the book before generating a full-book recap.",
@@ -455,6 +599,13 @@ def create_full_book_recap(
 
     threshold = settings.book_completion_threshold_percent
     if progress.progress_percent < threshold:
+        logger.info(
+            "Full-book recap request aborted: incomplete (book_id=%s, progress=%.2f, threshold=%.2f, total_ms=%d)",
+            book_id,
+            progress.progress_percent,
+            threshold,
+            int(round((time.perf_counter() - request_started_at) * 1000)),
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
@@ -463,69 +614,163 @@ def create_full_book_recap(
             ),
         )
 
-    cache_key = (str(book.id), book.updated_at.isoformat(), settings.sarvam_model)
-    with _full_book_cache_lock:
-        cached_response = _full_book_recap_cache.get(cache_key)
-        if cached_response is not None:
-            _full_book_recap_cache.move_to_end(cache_key)
-            return cached_response.model_copy(update={"cached": True})
+    cache_hash, recap_object_key = _full_book_cache_identity(book, settings)
 
-    try:
-        epub_bytes = storage.read_object(book.stored_file_path)
-    except StorageNotFoundError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book file not found.",
-        ) from exc
-    except StorageError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-
-    try:
-        extracted = extract_full_book_text(epub_bytes)
-    except CfiResolutionError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"Could not extract book content: {exc.message}",
-        ) from exc
-
-    if not extracted.text.strip():
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="No readable story text found in this book.",
+    # Fast path: in-memory cache hit.
+    mem_cached = _get_memory_full_book_cache(cache_hash)
+    if mem_cached is not None:
+        logger.info(
+            "Full-book recap request complete (book_id=%s, cache_layer=memory, cache_hit=True, total_ms=%d)",
+            book_id,
+            int(round((time.perf_counter() - request_started_at) * 1000)),
         )
+        return mem_cached.model_copy(update={"cached": True})
 
-    try:
-        result = sarvam_client.generate_full_book_recap(
-            text=extracted.text,
+    # Persistent cache check (survives restarts and Vercel cold starts).
+    persisted = _read_cached_full_book_recap(storage, recap_object_key)
+    if persisted is not None:
+        _store_memory_full_book_cache(cache_hash, persisted)
+        logger.info(
+            "Full-book recap request complete (book_id=%s, cache_layer=storage, cache_hit=True, object_key=%s, total_ms=%d)",
+            book_id,
+            recap_object_key,
+            int(round((time.perf_counter() - request_started_at) * 1000)),
+        )
+        return persisted.model_copy(update={"cached": True})
+
+    # Deduplicate concurrent generation requests in the same process.
+    inflight_lock = _get_inflight_lock(f"recap-text:{cache_hash}")
+    with inflight_lock:
+        mem_cached = _get_memory_full_book_cache(cache_hash)
+        if mem_cached is not None:
+            logger.info(
+                "Full-book recap request complete after wait (book_id=%s, cache_layer=memory, cache_hit=True, total_ms=%d)",
+                book_id,
+                int(round((time.perf_counter() - request_started_at) * 1000)),
+            )
+            return mem_cached.model_copy(update={"cached": True})
+
+        persisted = _read_cached_full_book_recap(storage, recap_object_key)
+        if persisted is not None:
+            _store_memory_full_book_cache(cache_hash, persisted)
+            logger.info(
+                "Full-book recap request complete after wait (book_id=%s, cache_layer=storage, cache_hit=True, object_key=%s, total_ms=%d)",
+                book_id,
+                recap_object_key,
+                int(round((time.perf_counter() - request_started_at) * 1000)),
+            )
+            return persisted.model_copy(update={"cached": True})
+
+        storage_started_at = time.perf_counter()
+        try:
+            epub_bytes = storage.read_object(book.stored_file_path)
+        except StorageNotFoundError as exc:
+            logger.warning(
+                "Full-book recap EPUB missing (book_id=%s, object_key=%s, storage_read_ms=%d, total_ms=%d)",
+                book_id,
+                book.stored_file_path,
+                int(round((time.perf_counter() - storage_started_at) * 1000)),
+                int(round((time.perf_counter() - request_started_at) * 1000)),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Book file not found.",
+            ) from exc
+        except StorageError as exc:
+            logger.warning(
+                "Full-book recap EPUB read failed (book_id=%s, object_key=%s, status=%d, storage_read_ms=%d, total_ms=%d)",
+                book_id,
+                book.stored_file_path,
+                exc.status_code,
+                int(round((time.perf_counter() - storage_started_at) * 1000)),
+                int(round((time.perf_counter() - request_started_at) * 1000)),
+            )
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        storage_read_ms = int(round((time.perf_counter() - storage_started_at) * 1000))
+
+        extract_started_at = time.perf_counter()
+        try:
+            extracted = extract_full_book_text(epub_bytes)
+        except CfiResolutionError as exc:
+            logger.warning(
+                "Full-book recap extraction failed (book_id=%s, extract_ms=%d, total_ms=%d)",
+                book_id,
+                int(round((time.perf_counter() - extract_started_at) * 1000)),
+                int(round((time.perf_counter() - request_started_at) * 1000)),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Could not extract book content: {exc.message}",
+            ) from exc
+        extract_ms = int(round((time.perf_counter() - extract_started_at) * 1000))
+
+        if not extracted.text.strip():
+            logger.warning(
+                "Full-book recap extraction empty (book_id=%s, extract_ms=%d, total_ms=%d)",
+                book_id,
+                extract_ms,
+                int(round((time.perf_counter() - request_started_at) * 1000)),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="No readable story text found in this book.",
+            )
+
+        llm_started_at = time.perf_counter()
+        try:
+            result = sarvam_client.generate_full_book_recap(
+                text=extracted.text,
+                title=book.title,
+                author=book.author,
+            )
+        except SarvamServiceError as exc:
+            logger.warning(
+                "Full-book recap LLM failed (book_id=%s, status=%d, llm_ms=%d, total_ms=%d)",
+                book_id,
+                exc.status_code,
+                int(round((time.perf_counter() - llm_started_at) * 1000)),
+                int(round((time.perf_counter() - request_started_at) * 1000)),
+            )
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        llm_ms = int(round((time.perf_counter() - llm_started_at) * 1000))
+
+        response = FullBookRecapResponse(
+            book_id=book.id,
             title=book.title,
-            author=book.author,
+            overall_story=result.overall_story,
+            major_events=result.major_events,
+            character_development=result.character_development,
+            themes=result.themes,
+            ending=result.ending,
+            narration_text=result.narration_text,
+            chapters_included=extracted.chapters_included,
+            chunk_count=result.chunk_count,
+            characters_processed=extracted.characters_extracted,
+            cached=False,
+            generated_at=datetime.now(timezone.utc),
         )
-    except SarvamServiceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
-    response = FullBookRecapResponse(
-        book_id=book.id,
-        title=book.title,
-        overall_story=result.overall_story,
-        major_events=result.major_events,
-        character_development=result.character_development,
-        themes=result.themes,
-        ending=result.ending,
-        narration_text=result.narration_text,
-        chapters_included=extracted.chapters_included,
-        chunk_count=result.chunk_count,
-        characters_processed=extracted.characters_extracted,
-        cached=False,
-        generated_at=datetime.now(timezone.utc),
-    )
+        # Persist only completed, valid full-book recaps.
+        persisted_ok = _write_cached_full_book_recap(storage, recap_object_key, response)
+        _store_memory_full_book_cache(cache_hash, response)
 
-    with _full_book_cache_lock:
-        _full_book_recap_cache[cache_key] = response
-        _full_book_recap_cache.move_to_end(cache_key)
-        while len(_full_book_recap_cache) > FULL_BOOK_CACHE_MAX_ENTRIES:
-            _full_book_recap_cache.popitem(last=False)
-
-    return response
+        logger.info(
+            "Full-book recap request complete (book_id=%s, cache_hit=False, persisted=%s, "
+            "object_key=%s, epub_bytes=%d, chapters=%d, chars=%d, chunk_count=%d, "
+            "storage_read_ms=%d, extract_ms=%d, llm_ms=%d, total_ms=%d)",
+            book_id,
+            persisted_ok,
+            recap_object_key,
+            len(epub_bytes),
+            extracted.chapters_included,
+            extracted.characters_extracted,
+            result.chunk_count,
+            storage_read_ms,
+            extract_ms,
+            llm_ms,
+            int(round((time.perf_counter() - request_started_at) * 1000)),
+        )
+        return response
 
 
 @router.post("/{book_id}/recap/full/audio", response_model=FullBookRecapAudioResponse)
@@ -543,8 +788,27 @@ def create_full_book_recap_audio(
     a short-lived signed URL so large audio files bypass Vercel's HTTP response path.
     In local mode, returns a backend streaming URL backed by local storage.
     """
+    request_started_at = time.perf_counter()
+    bucket_name = (
+        settings.supabase_storage_bucket
+        if settings.storage_backend == "supabase"
+        else str(settings.storage_path)
+    )
+    logger.info(
+        "Full-book recap audio request start (book_id=%s, storage_backend=%s, bucket=%s, text_chars=%d)",
+        book_id,
+        settings.storage_backend,
+        bucket_name,
+        len(payload.text),
+    )
+
     book = db.get(Book, book_id)
     if book is None:
+        logger.info(
+            "Full-book recap audio aborted: book not found (book_id=%s, total_ms=%d)",
+            book_id,
+            int(round((time.perf_counter() - request_started_at) * 1000)),
+        )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Book not found.",
@@ -553,6 +817,11 @@ def create_full_book_recap_audio(
     statement = select(ReadingProgress).where(ReadingProgress.book_id == book_id)
     progress = db.scalar(statement)
     if progress is None or not progress.cfi.strip():
+        logger.info(
+            "Full-book recap audio aborted: no progress (book_id=%s, total_ms=%d)",
+            book_id,
+            int(round((time.perf_counter() - request_started_at) * 1000)),
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Complete the book before generating full-book recap audio.",
@@ -560,12 +829,39 @@ def create_full_book_recap_audio(
 
     threshold = settings.book_completion_threshold_percent
     if progress.progress_percent < threshold:
+        logger.info(
+            "Full-book recap audio aborted: incomplete (book_id=%s, progress=%.2f, threshold=%.2f, total_ms=%d)",
+            book_id,
+            progress.progress_percent,
+            threshold,
+            int(round((time.perf_counter() - request_started_at) * 1000)),
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
                 "Complete the book before generating full-book recap audio "
                 f"(currently at {progress.progress_percent:.1f}%, requires at least {threshold:.0f}%)."
             ),
+        )
+
+    # If a saved full-book recap exists for this book/config, ensure audio matches it exactly.
+    recap_cache_hash, recap_object_key = _full_book_cache_identity(book, settings)
+    saved_recap = _get_memory_full_book_cache(recap_cache_hash)
+    if saved_recap is None:
+        saved_recap = _read_cached_full_book_recap(storage, recap_object_key)
+        if saved_recap is not None:
+            _store_memory_full_book_cache(recap_cache_hash, saved_recap)
+
+    if saved_recap is not None and payload.text != saved_recap.narration_text.strip():
+        logger.warning(
+            "Full-book recap audio rejected stale narration text (book_id=%s, requested_chars=%d, saved_chars=%d)",
+            book_id,
+            len(payload.text),
+            len(saved_recap.narration_text.strip()),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Full-book recap has changed since this view loaded. Reopen the recap before generating audio.",
         )
 
     cache_hash = compute_recap_audio_cache_hash(
@@ -580,22 +876,52 @@ def create_full_book_recap_audio(
     local_stream_url = f"{settings.api_v1_prefix}/books/{book_id}/recap/full/audio/{cache_hash}"
 
     # 1. Check cache first (issuing a fresh signed URL without calling Sarvam TTS).
-    try:
-        signed_url = storage.create_signed_url(object_key, expires_in)
-    except StorageNotFoundError:
-        signed_url = None
-        cache_hit = False
-    except StorageError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-    else:
-        cache_hit = True
+    def check_audio_cache() -> tuple[bool, str | None, int]:
+        started = time.perf_counter()
+        try:
+            url = storage.create_signed_url(object_key, expires_in)
+        except StorageNotFoundError:
+            ms = int(round((time.perf_counter() - started) * 1000))
+            logger.info(
+                "Full-book recap audio cache miss (expected; book_id=%s, bucket=%s, object_key=%s, sign_check_ms=%d)",
+                book_id,
+                bucket_name,
+                object_key,
+                ms,
+            )
+            return False, None, ms
+        except StorageError as exc:
+            ms = int(round((time.perf_counter() - started) * 1000))
+            logger.warning(
+                "Full-book recap audio cache-check sign failed (book_id=%s, bucket=%s, object_key=%s, status=%d, sign_check_ms=%d, total_ms=%d)",
+                book_id,
+                bucket_name,
+                object_key,
+                exc.status_code,
+                ms,
+                int(round((time.perf_counter() - request_started_at) * 1000)),
+            )
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        else:
+            ms = int(round((time.perf_counter() - started) * 1000))
+            return True, url, ms
 
-    if cache_hit:
-        if signed_url is not None:
+    def build_cached_audio_response(url: str | None, ms: int) -> FullBookRecapAudioResponse:
+        logger.info(
+            "Full-book recap audio request complete (book_id=%s, bucket=%s, object_key=%s, "
+            "cache_hit=True, has_signed_url=%s, sign_check_ms=%d, total_ms=%d)",
+            book_id,
+            bucket_name,
+            object_key,
+            url is not None,
+            ms,
+            int(round((time.perf_counter() - request_started_at) * 1000)),
+        )
+        if url is not None:
             expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
             return FullBookRecapAudioResponse(
                 book_id=book_id,
-                audio_url=signed_url,
+                audio_url=url,
                 content_type="audio/wav",
                 expires_in=expires_in,
                 expires_at=expires_at,
@@ -610,45 +936,105 @@ def create_full_book_recap_audio(
             cached=True,
         )
 
-    # 2. Cache miss: synthesize full-book recap audio with existing Sarvam TTS pipeline.
-    try:
-        result = tts_client.synthesize_text(payload.text)
-    except SarvamTtsError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    cache_hit, signed_url, sign_check_ms = check_audio_cache()
+    if cache_hit:
+        return build_cached_audio_response(signed_url, sign_check_ms)
 
-    # 3. Persist WAV directly to the configured storage backend (upsert=True handles races).
-    try:
-        storage.put_object(object_key, result.audio_bytes, result.content_type, upsert=True)
-    except StorageError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    # Deduplicate concurrent TTS synthesis for the same audio cache key in-process.
+    inflight_lock = _get_inflight_lock(f"recap-audio:{book_id}:{cache_hash}")
+    with inflight_lock:
+        cache_hit, signed_url, sign_check_ms = check_audio_cache()
+        if cache_hit:
+            return build_cached_audio_response(signed_url, sign_check_ms)
 
-    # 4. Issue a short-lived signed URL (or local streaming URL in local dev mode).
-    try:
-        signed_url = storage.create_signed_url(object_key, expires_in)
-    except StorageError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        # 2. Cache miss: synthesize full-book recap audio with existing Sarvam TTS pipeline.
+        tts_started_at = time.perf_counter()
+        try:
+            result = tts_client.synthesize_text(payload.text)
+        except SarvamTtsError as exc:
+            logger.warning(
+                "Full-book recap audio TTS failed (book_id=%s, status=%d, tts_ms=%d, total_ms=%d)",
+                book_id,
+                exc.status_code,
+                int(round((time.perf_counter() - tts_started_at) * 1000)),
+                int(round((time.perf_counter() - request_started_at) * 1000)),
+            )
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        tts_ms = int(round((time.perf_counter() - tts_started_at) * 1000))
 
-    if signed_url is not None:
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+        # 3. Persist WAV directly to the configured storage backend (upsert=True handles races).
+        upload_started_at = time.perf_counter()
+        try:
+            storage.put_object(object_key, result.audio_bytes, result.content_type, upsert=True)
+        except StorageError as exc:
+            logger.warning(
+                "Full-book recap audio upload failed (book_id=%s, bucket=%s, object_key=%s, status=%d, size_bytes=%d, upload_ms=%d, total_ms=%d)",
+                book_id,
+                bucket_name,
+                object_key,
+                exc.status_code,
+                len(result.audio_bytes),
+                int(round((time.perf_counter() - upload_started_at) * 1000)),
+                int(round((time.perf_counter() - request_started_at) * 1000)),
+            )
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        upload_ms = int(round((time.perf_counter() - upload_started_at) * 1000))
+
+        # 4. Issue a short-lived signed URL (or local streaming URL in local dev mode).
+        sign_after_started_at = time.perf_counter()
+        try:
+            signed_url = storage.create_signed_url(object_key, expires_in)
+        except StorageError as exc:
+            logger.warning(
+                "Full-book recap audio post-upload sign failed (book_id=%s, bucket=%s, object_key=%s, status=%d, sign_after_upload_ms=%d, total_ms=%d)",
+                book_id,
+                bucket_name,
+                object_key,
+                exc.status_code,
+                int(round((time.perf_counter() - sign_after_started_at) * 1000)),
+                int(round((time.perf_counter() - request_started_at) * 1000)),
+            )
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        sign_after_upload_ms = int(round((time.perf_counter() - sign_after_started_at) * 1000))
+
+        logger.info(
+            "Full-book recap audio request complete (book_id=%s, bucket=%s, object_key=%s, "
+            "cache_hit=False, chunk_count=%d, size_bytes=%d, has_signed_url=%s, "
+            "sign_check_ms=%d, tts_ms=%d, upload_ms=%d, sign_after_upload_ms=%d, total_ms=%d)",
+            book_id,
+            bucket_name,
+            object_key,
+            result.chunk_count,
+            len(result.audio_bytes),
+            signed_url is not None,
+            sign_check_ms,
+            tts_ms,
+            upload_ms,
+            sign_after_upload_ms,
+            int(round((time.perf_counter() - request_started_at) * 1000)),
+        )
+
+        if signed_url is not None:
+            expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+            return FullBookRecapAudioResponse(
+                book_id=book_id,
+                audio_url=signed_url,
+                content_type=result.content_type,
+                expires_in=expires_in,
+                expires_at=expires_at,
+                cached=False,
+                size_bytes=len(result.audio_bytes),
+            )
+
         return FullBookRecapAudioResponse(
             book_id=book_id,
-            audio_url=signed_url,
+            audio_url=local_stream_url,
             content_type=result.content_type,
-            expires_in=expires_in,
-            expires_at=expires_at,
+            expires_in=None,
+            expires_at=None,
             cached=False,
             size_bytes=len(result.audio_bytes),
         )
-
-    return FullBookRecapAudioResponse(
-        book_id=book_id,
-        audio_url=local_stream_url,
-        content_type=result.content_type,
-        expires_in=None,
-        expires_at=None,
-        cached=False,
-        size_bytes=len(result.audio_bytes),
-    )
 
 
 @router.get("/{book_id}/recap/full/audio/{cache_hash}")
