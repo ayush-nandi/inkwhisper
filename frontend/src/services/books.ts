@@ -42,6 +42,22 @@ export interface RecapAudioRequest {
   cfi: string
 }
 
+export interface FullBookRecapResponse {
+  book_id: string
+  title: string
+  overall_story: string
+  major_events: string[]
+  character_development: string
+  themes: string[]
+  ending: string
+  narration_text: string
+  chapters_included: number
+  chunk_count: number
+  characters_processed: number
+  cached: boolean
+  generated_at: string
+}
+
 export class ApiError extends Error {
   readonly status: number
 
@@ -299,4 +315,30 @@ export async function generateRecapAudio(
   }
 
   return blob
+}
+
+export async function generateFullBookRecap(
+  bookId: string,
+  signal?: AbortSignal,
+): Promise<FullBookRecapResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/recap/full`,
+    {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+      },
+      signal,
+    },
+  )
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to generate full-book recap (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  return (await response.json()) as FullBookRecapResponse
 }

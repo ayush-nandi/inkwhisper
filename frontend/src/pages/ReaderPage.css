@@ -126,6 +126,17 @@
   color: #161513;
 }
 
+.reader-btn-complete {
+  border-color: #2f855a;
+  color: #2f855a;
+  background: transparent;
+}
+
+.reader-theme-dark .reader-btn-complete {
+  border-color: #68d391;
+  color: #68d391;
+}
+
 .reader-btn-compact {
   padding: 5px 8px;
 }
@@ -431,6 +442,56 @@
   margin: 0;
   font-size: 0.94rem;
   line-height: 1.65;
+  color: var(--r-text);
+}
+
+.full-recap-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.full-recap-section h3 {
+  margin: 0 0 6px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--r-accent);
+}
+
+.full-recap-section p {
+  margin: 0;
+  font-size: 0.93rem;
+  line-height: 1.6;
+  color: var(--r-text);
+}
+
+.full-recap-section ul {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.92rem;
+  line-height: 1.5;
+  color: var(--r-text);
+}
+
+.theme-list {
+  list-style: none;
+  padding-left: 0 !important;
+  flex-direction: row !important;
+  flex-wrap: wrap;
+  gap: 6px !important;
+}
+
+.theme-chip {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--r-border);
+  background: var(--r-panel);
+  font-size: 0.8rem;
   color: var(--r-text);
 }
 

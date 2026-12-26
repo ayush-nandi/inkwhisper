@@ -1,5 +1,7 @@
 import logging
+from collections import OrderedDict
 from datetime import datetime, timezone
+from threading import Lock
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
@@ -14,13 +16,17 @@ from app.models.book import Book
 from app.models.reading_progress import ReadingProgress
 from app.schemas.book import BookResponse
 from app.schemas.reading_progress import ReadingProgressResponse, ReadingProgressUpdate
-from app.schemas.recap import RecapAudioRequest, RecapResponse
+from app.schemas.recap import FullBookRecapResponse, RecapAudioRequest, RecapResponse
 from app.services.epub import (
     InvalidEpubError,
     parse_and_validate_epub,
     sanitize_original_filename,
 )
-from app.services.epub_text import CfiResolutionError, extract_text_up_to_cfi
+from app.services.epub_text import (
+    CfiResolutionError,
+    extract_full_book_text,
+    extract_text_up_to_cfi,
+)
 from app.services.sarvam import (
     SarvamClient,
     SarvamServiceError,
@@ -42,6 +48,18 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/books", tags=["books"])
 
 UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
+FULL_BOOK_CACHE_MAX_ENTRIES = 32
+
+_full_book_cache_lock = Lock()
+_full_book_recap_cache: OrderedDict[tuple[str, str, str], FullBookRecapResponse] = (
+    OrderedDict()
+)
+
+
+def clear_full_book_recap_cache() -> None:
+    """Clear the in-memory full-book recap cache (used by tests)."""
+    with _full_book_cache_lock:
+        _full_book_recap_cache.clear()
 
 COVER_MEDIA_TYPES: dict[str, str] = {
     ".jpg": "image/jpeg",
@@ -419,3 +437,114 @@ def create_recap_audio(
             "Cache-Control": "no-store",
         },
     )
+
+
+@router.post("/{book_id}/recap/full", response_model=FullBookRecapResponse)
+def create_full_book_recap(
+    book_id: UUID,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    sarvam_client: SarvamClient = Depends(get_sarvam_client),
+) -> FullBookRecapResponse:
+    """Generate a structured full-book recap once a book is marked completed."""
+    book = db.get(Book, book_id)
+    if book is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book not found.",
+        )
+
+    statement = select(ReadingProgress).where(ReadingProgress.book_id == book_id)
+    progress = db.scalar(statement)
+    if progress is None or not progress.cfi.strip():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Complete the book before generating a full-book recap.",
+        )
+
+    threshold = settings.book_completion_threshold_percent
+    if progress.progress_percent < threshold:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Complete the book before generating a full-book recap "
+                f"(currently at {progress.progress_percent:.1f}%, requires at least {threshold:.0f}%)."
+            ),
+        )
+
+    cache_key = (str(book.id), book.updated_at.isoformat(), settings.sarvam_model)
+    with _full_book_cache_lock:
+        cached_response = _full_book_recap_cache.get(cache_key)
+        if cached_response is not None:
+            _full_book_recap_cache.move_to_end(cache_key)
+            return cached_response.model_copy(update={"cached": True})
+
+    try:
+        epub_file = resolve_storage_path(book.stored_file_path, settings)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book file not found.",
+        ) from exc
+
+    if not epub_file.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book file not found.",
+        )
+
+    try:
+        epub_bytes = epub_file.read_bytes()
+    except OSError as exc:
+        logger.exception("Failed to read stored EPUB for full-book recap")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to read stored book file.",
+        ) from exc
+
+    try:
+        extracted = extract_full_book_text(epub_bytes)
+    except CfiResolutionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Could not extract book content: {exc.message}",
+        ) from exc
+
+    if not extracted.text.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="No readable story text found in this book.",
+        )
+
+    try:
+        result = sarvam_client.generate_full_book_recap(
+            text=extracted.text,
+            title=book.title,
+            author=book.author,
+        )
+    except SarvamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    response = FullBookRecapResponse(
+        book_id=book.id,
+        title=book.title,
+        overall_story=result.overall_story,
+        major_events=result.major_events,
+        character_development=result.character_development,
+        themes=result.themes,
+        ending=result.ending,
+        narration_text=result.narration_text,
+        chapters_included=extracted.chapters_included,
+        chunk_count=result.chunk_count,
+        characters_processed=extracted.characters_extracted,
+        cached=False,
+        generated_at=datetime.now(timezone.utc),
+    )
+
+    with _full_book_cache_lock:
+        _full_book_recap_cache[cache_key] = response
+        _full_book_recap_cache.move_to_end(cache_key)
+        while len(_full_book_recap_cache) > FULL_BOOK_CACHE_MAX_ENTRIES:
+            _full_book_recap_cache.popitem(last=False)
+
+    return response

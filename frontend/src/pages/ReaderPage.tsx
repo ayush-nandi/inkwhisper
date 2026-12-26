@@ -10,10 +10,12 @@ import {
   fetchBook,
   fetchBookFile,
   fetchReadingProgress,
+  generateFullBookRecap,
   generateRecap,
   generateRecapAudio,
   saveReadingProgress,
   type Book,
+  type FullBookRecapResponse,
   type ReadingProgressUpdate,
   type RecapResponse,
 } from '../services/books'
@@ -21,17 +23,26 @@ import './ReaderPage.css'
 
 type ReaderTheme = 'light' | 'dark'
 type SaveState = 'idle' | 'saving' | 'saved' | 'error'
+type RecapMode = 'partial' | 'full'
 type RecapState =
   | { status: 'idle' }
   | { status: 'saving_location' }
   | { status: 'generating' }
   | { status: 'ready'; data: RecapResponse }
   | { status: 'error'; message: string }
+type FullBookRecapState =
+  | { status: 'idle' }
+  | { status: 'saving_location' }
+  | { status: 'generating' }
+  | { status: 'ready'; data: FullBookRecapResponse }
+  | { status: 'error'; message: string }
 type RecapAudioState =
   | { status: 'idle' }
   | { status: 'loading'; recapKey: string }
   | { status: 'ready'; recapKey: string; objectUrl: string }
   | { status: 'error'; recapKey: string; message: string }
+
+const COMPLETION_THRESHOLD_PERCENT = 98
 
 interface LoadedBookData {
   book: Book
@@ -194,11 +205,16 @@ export function ReaderPage() {
   const [progressPercent, setProgressPercent] = useState<number>(0)
   const [chapterHref, setChapterHref] = useState<string | null>(null)
   const [currentCfi, setCurrentCfi] = useState<string | null>(null)
+  const [isBookAtEnd, setIsBookAtEnd] = useState(false)
   const [saveState, setSaveState] = useState<SaveState>('idle')
   const [isReadyToRead, setIsReadyToRead] = useState(false)
   const [renderError, setRenderError] = useState<string | null>(null)
   const [recapOpen, setRecapOpen] = useState(false)
+  const [recapMode, setRecapMode] = useState<RecapMode>('partial')
   const [recapState, setRecapState] = useState<RecapState>({ status: 'idle' })
+  const [fullRecapState, setFullRecapState] = useState<FullBookRecapState>({
+    status: 'idle',
+  })
   const [recapAudioState, setRecapAudioState] = useState<RecapAudioState>({
     status: 'idle',
   })
@@ -313,6 +329,7 @@ export function ReaderPage() {
         setCurrentCfi(initialCfi)
         setProgressPercent(initialProgressPercent)
         setChapterHref(initialChapterHref)
+        setIsBookAtEnd(initialProgressPercent >= COMPLETION_THRESHOLD_PERCENT)
         setSaveState(progress.has_progress ? 'saved' : 'idle')
         setLoadState({
           status: 'ready',
@@ -384,6 +401,7 @@ export function ReaderPage() {
     let initialRelocationSeen = false
 
     const handleRelocated = (location: {
+      atEnd?: boolean
       start?: { cfi?: string; href?: string; percentage?: number }
     }) => {
       if (cancelled) {
@@ -404,6 +422,11 @@ export function ReaderPage() {
         nextPercent = clampPercent(location.start.percentage * 100)
       }
 
+      const reachedEnd = Boolean(location.atEnd)
+      if (reachedEnd) {
+        nextPercent = 100
+      }
+
       currentCfiRef.current = cfi
       currentChapterRef.current = nextChapter
       currentPercentRef.current = nextPercent
@@ -411,6 +434,9 @@ export function ReaderPage() {
       setCurrentCfi(cfi)
       setChapterHref(nextChapter)
       setProgressPercent(nextPercent)
+      if (reachedEnd || nextPercent >= COMPLETION_THRESHOLD_PERCENT) {
+        setIsBookAtEnd(true)
+      }
 
       if (currentRecapCfiRef.current && currentRecapCfiRef.current !== cfi) {
         invalidateRecapAudio()
@@ -636,6 +662,7 @@ export function ReaderPage() {
 
     invalidateRecapAudio()
     currentRecapCfiRef.current = null
+    setRecapMode('partial')
     setRecapOpen(true)
 
     const cfi = currentCfiRef.current
@@ -713,18 +740,103 @@ export function ReaderPage() {
     }
   }
 
-  const handleListenToRecap = async (data: RecapResponse) => {
+  const handleRequestFullBookRecap = async () => {
     if (!bookId) {
       return
     }
-    const recapKey = `${bookId}:${data.cfi}:${data.generated_at}`
+    recapAbortRef.current?.abort()
+    const controller = new AbortController()
+    recapAbortRef.current = controller
 
-    // Prevent duplicate requests while audio generation is already running.
+    setRecapMode('full')
+    setRecapOpen(true)
+
+    const cfi = currentCfiRef.current
+    if (!cfi) {
+      setFullRecapState({
+        status: 'error',
+        message: 'Reading position is not ready yet. Please open the final page first.',
+      })
+      return
+    }
+
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    pendingPayloadRef.current = null
+
+    setFullRecapState({ status: 'saving_location' })
+    setSaveState('saving')
+
+    try {
+      await saveReadingProgress(bookId, {
+        cfi,
+        chapter_href: currentChapterRef.current,
+        progress_percent: currentPercentRef.current,
+      })
+      if (!mountedRef.current || controller.signal.aborted) {
+        return
+      }
+      setSaveState('saved')
+    } catch (error: unknown) {
+      if (!mountedRef.current || controller.signal.aborted) {
+        return
+      }
+      setSaveState('error')
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Could not save your reading position.'
+      setFullRecapState({
+        status: 'error',
+        message: `Unable to save your reading position: ${message}`,
+      })
+      return
+    }
+
+    setFullRecapState({ status: 'generating' })
+    try {
+      const data = await generateFullBookRecap(bookId, controller.signal)
+      if (!mountedRef.current || controller.signal.aborted) {
+        return
+      }
+      setFullRecapState({ status: 'ready', data })
+    } catch (error: unknown) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        (error instanceof DOMException && error.name === 'AbortError')
+      ) {
+        return
+      }
+      setFullRecapState({
+        status: 'error',
+        message:
+          error instanceof Error
+            ? error.message
+            : 'Failed to generate full-book recap.',
+      })
+    } finally {
+      if (recapAbortRef.current === controller) {
+        recapAbortRef.current = null
+      }
+    }
+  }
+
+  const handleListenToText = async (
+    recapKey: string,
+    text: string,
+    cfiForRequest: string,
+  ) => {
+    if (!bookId) {
+      return
+    }
+
     if (recapAudioState.status === 'loading' && recapAudioState.recapKey === recapKey) {
       return
     }
 
-    // Reuse cached audio for the exact same recap during this session.
     if (recapAudioState.status === 'ready' && recapAudioState.recapKey === recapKey) {
       const player = audioElementRef.current
       if (player) {
@@ -744,7 +856,7 @@ export function ReaderPage() {
     try {
       const blob = await generateRecapAudio(
         bookId,
-        { text: data.recap, cfi: data.cfi },
+        { text, cfi: cfiForRequest },
         controller.signal,
       )
       if (!mountedRef.current || controller.signal.aborted) {
@@ -779,9 +891,28 @@ export function ReaderPage() {
     }
   }
 
+  const handleListenToRecap = (data: RecapResponse) => {
+    const recapKey = `partial:${bookId}:${data.cfi}:${data.generated_at}`
+    return handleListenToText(recapKey, data.recap, data.cfi)
+  }
+
+  const handleListenToFullRecap = (data: FullBookRecapResponse) => {
+    const cfi = currentCfiRef.current
+    if (!cfi) {
+      return
+    }
+    const recapKey = `full:${bookId}:${data.generated_at}`
+    return handleListenToText(recapKey, data.narration_text, cfi)
+  }
+
   const isRecapBusy =
     recapState.status === 'saving_location' ||
     recapState.status === 'generating'
+  const isFullRecapBusy =
+    fullRecapState.status === 'saving_location' ||
+    fullRecapState.status === 'generating'
+  const isBookCompleted =
+    isBookAtEnd || progressPercent >= COMPLETION_THRESHOLD_PERCENT
 
   const currentChapterLabel = findChapterLabel(tocItems, chapterHref)
 
@@ -926,10 +1057,21 @@ export function ReaderPage() {
             type="button"
             className="reader-btn reader-btn-primary"
             onClick={() => void handleRequestRecap()}
-            disabled={!isReadyToRead || isRecapBusy}
+            disabled={!isReadyToRead || isRecapBusy || isFullRecapBusy}
           >
             {isRecapBusy ? 'Recapping…' : 'Recap so far'}
           </button>
+
+          {isBookCompleted && (
+            <button
+              type="button"
+              className="reader-btn reader-btn-complete"
+              onClick={() => void handleRequestFullBookRecap()}
+              disabled={!isReadyToRead || isRecapBusy || isFullRecapBusy}
+            >
+              {isFullRecapBusy ? 'Generating…' : 'Full Book Recap'}
+            </button>
+          )}
 
           <button
             type="button"
@@ -1010,11 +1152,13 @@ export function ReaderPage() {
         {recapOpen && (
           <aside
             className="recap-drawer"
-            aria-label="Recap so far"
+            aria-label={recapMode === 'full' ? 'Full Book Recap' : 'Recap so far'}
             aria-live="polite"
           >
             <div className="toc-header">
-              <h2>Recap so far</h2>
+              <h2>
+                {recapMode === 'full' ? 'Full Book Recap' : 'Recap so far'}
+              </h2>
               <button
                 type="button"
                 className="toc-close"
@@ -1026,83 +1170,75 @@ export function ReaderPage() {
             </div>
 
             <div className="recap-content">
-              {recapState.status === 'saving_location' && (
-                <p className="recap-status">
-                  Saving your current reading position…
-                </p>
-              )}
-
-              {recapState.status === 'generating' && (
-                <p className="recap-status">
-                  Generating a spoiler-free recap up to your current page…
-                </p>
-              )}
-
-              {recapState.status === 'error' && (
-                <div className="recap-error" role="alert">
-                  <p>{recapState.message}</p>
-                  <button
-                    type="button"
-                    className="reader-btn reader-btn-primary"
-                    onClick={() => void handleRequestRecap()}
-                    disabled={!isReadyToRead}
-                  >
-                    Retry
-                  </button>
-                </div>
-              )}
-
-              {recapState.status === 'ready' && (() => {
-                const activeRecap = recapState.data
-                const activeRecapKey = `${bookId}:${activeRecap.cfi}:${activeRecap.generated_at}`
-                const isAudioLoading =
-                  recapAudioState.status === 'loading' &&
-                  recapAudioState.recapKey === activeRecapKey
-                const hasReadyAudio =
-                  recapAudioState.status === 'ready' &&
-                  recapAudioState.recapKey === activeRecapKey
-                const audioError =
-                  recapAudioState.status === 'error' &&
-                  recapAudioState.recapKey === activeRecapKey
-                    ? recapAudioState.message
-                    : null
-                const positionChanged =
-                  currentCfi !== null && currentCfi !== activeRecap.cfi
-
-                return (
-                  <>
-                    <p className="recap-meta">
-                      Covers through{' '}
-                      <strong>
-                        {Math.round(activeRecap.progress_percent)}%
-                      </strong>
-                      {findChapterLabel(tocItems, activeRecap.chapter_href)
-                        ? ` · ${findChapterLabel(tocItems, activeRecap.chapter_href)}`
-                        : ''}
-                      {activeRecap.chunk_count > 1
-                        ? ` · ${activeRecap.chunk_count} sections`
-                        : ''}
+              {recapMode === 'full' ? (
+                <>
+                  {fullRecapState.status === 'saving_location' && (
+                    <p className="recap-status">
+                      Confirming completion status…
                     </p>
+                  )}
 
-                    <div className="recap-audio-section">
-                      {positionChanged ? (
-                        <p className="recap-audio-stale">
-                          Reading position changed. Generate a fresh recap for
-                          updated audio.
+                  {fullRecapState.status === 'generating' && (
+                    <p className="recap-status">
+                      Summarizing the complete book across all chapters…
+                    </p>
+                  )}
+
+                  {fullRecapState.status === 'error' && (
+                    <div className="recap-error" role="alert">
+                      <p>{fullRecapState.message}</p>
+                      <button
+                        type="button"
+                        className="reader-btn reader-btn-primary"
+                        onClick={() => void handleRequestFullBookRecap()}
+                        disabled={!isReadyToRead}
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+
+                  {fullRecapState.status === 'ready' && (() => {
+                    const fullRecap = fullRecapState.data
+                    const fullRecapKey = `full:${bookId}:${fullRecap.generated_at}`
+                    const isAudioLoading =
+                      recapAudioState.status === 'loading' &&
+                      recapAudioState.recapKey === fullRecapKey
+                    const hasReadyAudio =
+                      recapAudioState.status === 'ready' &&
+                      recapAudioState.recapKey === fullRecapKey
+                    const audioError =
+                      recapAudioState.status === 'error' &&
+                      recapAudioState.recapKey === fullRecapKey
+                        ? recapAudioState.message
+                        : null
+
+                    return (
+                      <>
+                        <p className="recap-meta">
+                          Complete book ·{' '}
+                          <strong>{fullRecap.chapters_included}</strong>{' '}
+                          {fullRecap.chapters_included === 1
+                            ? 'chapter'
+                            : 'chapters'}
+                          {fullRecap.chunk_count > 1
+                            ? ` · ${fullRecap.chunk_count} sections`
+                            : ''}
+                          {fullRecap.cached ? ' · Cached' : ''}
                         </p>
-                      ) : (
-                        <>
+
+                        <div className="recap-audio-section">
                           <button
                             type="button"
                             className="reader-btn recap-listen-btn"
-                            onClick={() => void handleListenToRecap(activeRecap)}
-                            disabled={isAudioLoading}
+                            onClick={() => void handleListenToFullRecap(fullRecap)}
+                            disabled={isAudioLoading || !currentCfi}
                           >
                             {isAudioLoading
                               ? 'Generating audio…'
                               : hasReadyAudio
-                                ? 'Replay recap'
-                                : 'Listen to recap'}
+                                ? 'Replay full recap'
+                                : 'Listen to full recap'}
                           </button>
 
                           {audioError && (
@@ -1112,7 +1248,7 @@ export function ReaderPage() {
                                 type="button"
                                 className="reader-btn"
                                 onClick={() =>
-                                  void handleListenToRecap(activeRecap)
+                                  void handleListenToFullRecap(fullRecap)
                                 }
                                 disabled={isAudioLoading}
                               >
@@ -1127,25 +1263,187 @@ export function ReaderPage() {
                               className="recap-audio-player"
                               controls
                               src={recapAudioState.objectUrl}
-                              aria-label="Voice recap player"
+                              aria-label="Full book voice recap player"
                             />
                           )}
-                        </>
-                      )}
-                    </div>
+                        </div>
 
-                    <div className="recap-paragraphs">
-                      {activeRecap.recap
-                        .split(/\n{2,}/)
-                        .map((paragraph) => paragraph.trim())
-                        .filter(Boolean)
-                        .map((paragraph, index) => (
-                          <p key={index}>{paragraph}</p>
-                        ))}
+                        <div className="full-recap-sections">
+                          {fullRecap.overall_story && (
+                            <section className="full-recap-section">
+                              <h3>Overall Story</h3>
+                              <p>{fullRecap.overall_story}</p>
+                            </section>
+                          )}
+
+                          {fullRecap.major_events.length > 0 && (
+                            <section className="full-recap-section">
+                              <h3>Major Events</h3>
+                              <ul>
+                                {fullRecap.major_events.map((event, idx) => (
+                                  <li key={idx}>{event}</li>
+                                ))}
+                              </ul>
+                            </section>
+                          )}
+
+                          {fullRecap.character_development && (
+                            <section className="full-recap-section">
+                              <h3>Character Development</h3>
+                              <p>{fullRecap.character_development}</p>
+                            </section>
+                          )}
+
+                          {fullRecap.themes.length > 0 && (
+                            <section className="full-recap-section">
+                              <h3>Themes</h3>
+                              <ul className="theme-list">
+                                {fullRecap.themes.map((themeItem, idx) => (
+                                  <li key={idx} className="theme-chip">
+                                    {themeItem}
+                                  </li>
+                                ))}
+                              </ul>
+                            </section>
+                          )}
+
+                          {fullRecap.ending && (
+                            <section className="full-recap-section">
+                              <h3>Ending</h3>
+                              <p>{fullRecap.ending}</p>
+                            </section>
+                          )}
+                        </div>
+                      </>
+                    )
+                  })()}
+                </>
+              ) : (
+                <>
+                  {recapState.status === 'saving_location' && (
+                    <p className="recap-status">
+                      Saving your current reading position…
+                    </p>
+                  )}
+
+                  {recapState.status === 'generating' && (
+                    <p className="recap-status">
+                      Generating a spoiler-free recap up to your current page…
+                    </p>
+                  )}
+
+                  {recapState.status === 'error' && (
+                    <div className="recap-error" role="alert">
+                      <p>{recapState.message}</p>
+                      <button
+                        type="button"
+                        className="reader-btn reader-btn-primary"
+                        onClick={() => void handleRequestRecap()}
+                        disabled={!isReadyToRead}
+                      >
+                        Retry
+                      </button>
                     </div>
-                  </>
-                )
-              })()}
+                  )}
+
+                  {recapState.status === 'ready' && (() => {
+                    const activeRecap = recapState.data
+                    const activeRecapKey = `partial:${bookId}:${activeRecap.cfi}:${activeRecap.generated_at}`
+                    const isAudioLoading =
+                      recapAudioState.status === 'loading' &&
+                      recapAudioState.recapKey === activeRecapKey
+                    const hasReadyAudio =
+                      recapAudioState.status === 'ready' &&
+                      recapAudioState.recapKey === activeRecapKey
+                    const audioError =
+                      recapAudioState.status === 'error' &&
+                      recapAudioState.recapKey === activeRecapKey
+                        ? recapAudioState.message
+                        : null
+                    const positionChanged =
+                      currentCfi !== null && currentCfi !== activeRecap.cfi
+
+                    return (
+                      <>
+                        <p className="recap-meta">
+                          Covers through{' '}
+                          <strong>
+                            {Math.round(activeRecap.progress_percent)}%
+                          </strong>
+                          {findChapterLabel(tocItems, activeRecap.chapter_href)
+                            ? ` · ${findChapterLabel(tocItems, activeRecap.chapter_href)}`
+                            : ''}
+                          {activeRecap.chunk_count > 1
+                            ? ` · ${activeRecap.chunk_count} sections`
+                            : ''}
+                        </p>
+
+                        <div className="recap-audio-section">
+                          {positionChanged ? (
+                            <p className="recap-audio-stale">
+                              Reading position changed. Generate a fresh recap
+                              for updated audio.
+                            </p>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="reader-btn recap-listen-btn"
+                                onClick={() =>
+                                  void handleListenToRecap(activeRecap)
+                                }
+                                disabled={isAudioLoading}
+                              >
+                                {isAudioLoading
+                                  ? 'Generating audio…'
+                                  : hasReadyAudio
+                                    ? 'Replay recap'
+                                    : 'Listen to recap'}
+                              </button>
+
+                              {audioError && (
+                                <div className="recap-audio-error" role="alert">
+                                  <p>{audioError}</p>
+                                  <button
+                                    type="button"
+                                    className="reader-btn"
+                                    onClick={() =>
+                                      void handleListenToRecap(activeRecap)
+                                    }
+                                    disabled={isAudioLoading}
+                                  >
+                                    Retry audio
+                                  </button>
+                                </div>
+                              )}
+
+                              {hasReadyAudio && (
+                                <audio
+                                  ref={audioElementRef}
+                                  className="recap-audio-player"
+                                  controls
+                                  src={recapAudioState.objectUrl}
+                                  aria-label="Voice recap player"
+                                />
+                              )}
+                            </>
+                          )}
+                        </div>
+
+                        <div className="recap-paragraphs">
+                          {activeRecap.recap
+                            .split(/\n{2,}/)
+                            .map((paragraph) => paragraph.trim())
+                            .filter(Boolean)
+                            .map((paragraph, index) => (
+                              <p key={index}>{paragraph}</p>
+                            ))}
+                        </div>
+                      </>
+                    )
+                  })()}
+                </>
+              )}
             </div>
           </aside>
         )}

@@ -39,3 +39,21 @@ class RecapAudioRequest(BaseModel):
             return None
         stripped = value.strip()
         return stripped or None
+
+
+class FullBookRecapResponse(BaseModel):
+    """Structured full-book recap generated after completing a book."""
+
+    book_id: UUID
+    title: str
+    overall_story: str
+    major_events: list[str]
+    character_development: str
+    themes: list[str]
+    ending: str
+    narration_text: str
+    chapters_included: int
+    chunk_count: int
+    characters_processed: int
+    cached: bool
+    generated_at: datetime
