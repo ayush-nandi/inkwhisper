@@ -3,12 +3,9 @@ export interface HealthResponse {
   service: string
 }
 
-const DEFAULT_API_BASE_URL = 'http://localhost:8000'
-
 export function getApiBaseUrl(): string {
   const configuredUrl = import.meta.env.VITE_API_BASE_URL?.trim()
-  const baseUrl = configuredUrl || DEFAULT_API_BASE_URL
-  return baseUrl.replace(/\/+$/, '')
+  return configuredUrl ? configuredUrl.replace(/\/+$/, '') : ''
 }
 
 export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
