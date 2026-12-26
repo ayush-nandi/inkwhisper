@@ -8,7 +8,17 @@
     },
     "frontend": {
       "root": "frontend",
-      "framework": "vite"
+      "framework": "vite",
+      "rewrites": [
+        {
+          "source": "/reader/(.*)",
+          "destination": "/index.html"
+        },
+        {
+          "source": "/((?!assets/)(?!.*\\.[^/]+$).*)",
+          "destination": "/index.html"
+        }
+      ]
     }
   },
   "rewrites": [
@@ -16,20 +26,6 @@
       "source": "/api/(.*)",
       "destination": {
         "service": "backend"
-      }
-    },
-    {
-      "source": "/reader/(.*)",
-      "destination": {
-        "service": "frontend",
-        "path": "/index.html"
-      }
-    },
-    {
-      "source": "/((?!api/|assets/)(?!.*\\.[^/]+$).*)",
-      "destination": {
-        "service": "frontend",
-        "path": "/index.html"
       }
     },
     {

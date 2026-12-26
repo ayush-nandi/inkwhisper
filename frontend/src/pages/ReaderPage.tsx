@@ -214,6 +214,7 @@ export function ReaderPage() {
   const suppressSaveRef = useRef(false)
   const saveTimerRef = useRef<number | null>(null)
   const pendingPayloadRef = useRef<ReadingProgressUpdate | null>(null)
+  const saveSeqRef = useRef(0)
   const mountedRef = useRef(true)
 
   const [loadAttempt, setLoadAttempt] = useState(0)
@@ -282,13 +283,35 @@ export function ReaderPage() {
         setSaveState('saving')
       }
 
+      const seq = ++saveSeqRef.current
+      console.debug('[InkWhisper:progress] save:start', {
+        seq,
+        bookId,
+        cfi: pending.cfi,
+        chapterHref: pending.chapter_href,
+        progressPercent: pending.progress_percent,
+        keepalive,
+      })
+
       saveReadingProgress(bookId, pending, keepalive)
-        .then(() => {
+        .then((saved) => {
+          console.debug('[InkWhisper:progress] save:ok', {
+            seq,
+            bookId,
+            cfi: saved.cfi,
+            progressPercent: saved.progress_percent,
+            updatedAt: saved.updated_at,
+          })
           if (!keepalive && mountedRef.current) {
             setSaveState('saved')
           }
         })
-        .catch(() => {
+        .catch((error: unknown) => {
+          console.debug('[InkWhisper:progress] save:error', {
+            seq,
+            bookId,
+            error: error instanceof Error ? error.name : 'unknown',
+          })
           if (!keepalive && mountedRef.current) {
             setSaveState('error')
           }
@@ -342,6 +365,15 @@ export function ReaderPage() {
         const initialProgressPercent = progress.has_progress
           ? clampPercent(progress.progress_percent)
           : 0
+
+        console.debug('[InkWhisper:progress] load:ok', {
+          bookId,
+          hasProgress: progress.has_progress,
+          initialCfi,
+          initialChapterHref,
+          initialProgressPercent,
+          updatedAt: progress.updated_at,
+        })
 
         currentCfiRef.current = initialCfi
         currentChapterRef.current = initialChapterHref
@@ -399,7 +431,8 @@ export function ReaderPage() {
     }
 
     const container = viewerRef.current
-    const { epubBuffer, initialCfi } = loadState.data
+    const { epubBuffer, initialCfi, book: loadedBook } = loadState.data
+    const activeBookId = loadedBook.id
     let cancelled = false
 
     const epubBook = ePub(epubBuffer.slice(0))
@@ -447,6 +480,20 @@ export function ReaderPage() {
       if (reachedEnd) {
         nextPercent = 100
       }
+
+      const willSave = initialRelocationSeen && !suppressSaveRef.current
+      console.debug('[InkWhisper:progress] relocated', {
+        bookId: activeBookId,
+        cfi,
+        chapterHref: nextChapter,
+        nextPercent,
+        rawStartPercentage: location.start?.percentage ?? null,
+        locationsReady: locationsReadyRef.current,
+        atEnd: reachedEnd,
+        initialRelocationSeen,
+        suppressSave: suppressSaveRef.current,
+        willSave,
+      })
 
       currentCfiRef.current = cfi
       currentChapterRef.current = nextChapter
@@ -502,7 +549,14 @@ export function ReaderPage() {
       })
 
     const displayPromise = initialCfi
-      ? rendition.display(initialCfi).catch(() => rendition.display())
+      ? rendition.display(initialCfi).catch((error: unknown) => {
+          console.debug('[InkWhisper:progress] display:fallback', {
+            bookId: activeBookId,
+            initialCfi,
+            error: error instanceof Error ? error.message : 'unknown',
+          })
+          return rendition.display()
+        })
       : rendition.display()
 
     displayPromise
@@ -516,9 +570,17 @@ export function ReaderPage() {
             return
           }
           locationsReadyRef.current = true
+          const previousPercent = currentPercentRef.current
           const accuratePercent = clampPercent(
             epubBook.locations.percentageFromCfi(currentCfiRef.current) * 100,
           )
+          console.debug('[InkWhisper:progress] locations:ready', {
+            bookId: activeBookId,
+            cfi: currentCfiRef.current,
+            previousPercent,
+            accuratePercent,
+            totalLocations: epubBook.locations.length(),
+          })
           currentPercentRef.current = accuratePercent
           setProgressPercent(accuratePercent)
         })
