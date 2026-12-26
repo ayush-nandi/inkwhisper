@@ -237,6 +237,7 @@ export async function saveReadingProgress(
   bookId: string,
   payload: ReadingProgressUpdate,
   keepalive = false,
+  signal?: AbortSignal,
 ): Promise<ReadingProgress> {
   const response = await fetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/progress`,
@@ -248,6 +249,7 @@ export async function saveReadingProgress(
       },
       body: JSON.stringify(payload),
       keepalive,
+      signal,
     },
   )
 

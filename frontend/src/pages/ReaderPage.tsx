@@ -24,7 +24,177 @@ import './ReaderPage.css'
 
 type ReaderTheme = 'light' | 'dark'
 type SaveState = 'idle' | 'saving' | 'saved' | 'error'
+type RestorationState =
+  | 'idle'
+  | 'initializing'
+  | 'restoring'
+  | 'ready'
+  | 'failed'
 type RecapMode = 'partial' | 'full'
+
+interface SavedReadingTarget {
+  cfi: string
+  chapterHref: string | null
+  progressPercent: number
+}
+
+interface ParsedCfiParts {
+  spinePath: string
+  contentSteps: number[]
+}
+
+const MAX_CFI_STEP_DELTA = 30
+const MAX_RESTORE_PERCENT_DELTA = 1.5
+const MAX_ADJACENT_SPINE_PERCENT_DELTA = 0.5
+const MAX_FALLBACK_PERCENT_DELTA = 2.0
+const MAX_RESTORE_ATTEMPTS = 3
+
+function parseCfiLocationParts(cfi: string): ParsedCfiParts | null {
+  const match = cfi.trim().match(/^epubcfi\((.+)\)$/)
+  if (!match) {
+    return null
+  }
+  const inner = match[1]
+  // For range CFIs like epubcfi(/6/8!/4/10,/1:0,/1:5), take base + start path.
+  const segments = inner.split(',')
+  const path = segments.length >= 2 ? `${segments[0]}${segments[1]}` : inner
+  const bangIndex = path.indexOf('!')
+  if (bangIndex === -1) {
+    return null
+  }
+
+  const spinePath = path.slice(0, bangIndex)
+  const contentPart = path.slice(bangIndex + 1).split(':')[0]
+  const contentSteps = contentPart
+    .split('/')
+    .filter((segment) => /^\d+$/.test(segment))
+    .map((segment) => Number(segment))
+
+  return {
+    spinePath,
+    contentSteps,
+  }
+}
+
+function isCfiNearTarget(
+  actualCfi: string | null,
+  targetCfi: string,
+  options?: {
+    actualPercent?: number | null
+    targetPercent?: number | null
+    locationsReady?: boolean
+  },
+): boolean {
+  if (!actualCfi) {
+    return false
+  }
+  if (actualCfi === targetCfi) {
+    return true
+  }
+
+  const actual = parseCfiLocationParts(actualCfi)
+  const target = parseCfiLocationParts(targetCfi)
+  const actualPercent = options?.actualPercent ?? null
+  const targetPercent = options?.targetPercent ?? null
+  const hasPercents =
+    Boolean(options?.locationsReady) &&
+    actualPercent !== null &&
+    targetPercent !== null &&
+    Number.isFinite(actualPercent) &&
+    Number.isFinite(targetPercent)
+
+  if (!actual || !target) {
+    return (
+      hasPercents &&
+      Math.abs(actualPercent - targetPercent) <= MAX_RESTORE_PERCENT_DELTA
+    )
+  }
+
+  if (actual.spinePath !== target.spinePath) {
+    return (
+      hasPercents &&
+      Math.abs(actualPercent - targetPercent) <= MAX_ADJACENT_SPINE_PERCENT_DELTA
+    )
+  }
+
+  if (
+    hasPercents &&
+    Math.abs(actualPercent - targetPercent) <= MAX_RESTORE_PERCENT_DELTA
+  ) {
+    return true
+  }
+
+  // If locations are ready and percentage clearly disagrees, reject even if step delta is small.
+  if (
+    hasPercents &&
+    Math.abs(actualPercent - targetPercent) > MAX_RESTORE_PERCENT_DELTA
+  ) {
+    return false
+  }
+
+  if (actual.contentSteps.length === 0 || target.contentSteps.length === 0) {
+    return false
+  }
+
+  const minLen = Math.min(actual.contentSteps.length, target.contentSteps.length)
+  let firstDiff = -1
+  for (let i = 0; i < minLen; i += 1) {
+    if (actual.contentSteps[i] !== target.contentSteps[i]) {
+      firstDiff = i
+      break
+    }
+  }
+
+  if (firstDiff === -1) {
+    // Identical path prefix (only deeper inline offset or char offset differs).
+    return true
+  }
+
+  // Step 0 separates top-level document nodes (e.g. head vs body); require exact match.
+  if (firstDiff === 0) {
+    return false
+  }
+
+  return (
+    Math.abs(actual.contentSteps[firstDiff] - target.contentSteps[firstDiff]) <=
+    MAX_CFI_STEP_DELTA
+  )
+}
+
+function waitForAnimationFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    window.requestAnimationFrame(() => resolve())
+  })
+}
+
+async function waitForLayoutSettle(delayMs = 0): Promise<void> {
+  if (typeof document !== 'undefined' && 'fonts' in document) {
+    try {
+      await document.fonts.ready
+    } catch {
+      // Non-fatal: continue settling via animation frames.
+    }
+  }
+  await waitForAnimationFrame()
+  await waitForAnimationFrame()
+  if (delayMs > 0) {
+    await new Promise<void>((resolve) => {
+      window.setTimeout(resolve, delayMs)
+    })
+    await waitForAnimationFrame()
+  }
+}
+
+function getCurrentRenditionCfi(rendition: Rendition): string | null {
+  try {
+    const location = rendition.currentLocation() as
+      | { start?: { cfi?: string } }
+      | undefined
+    return location?.start?.cfi ?? null
+  } catch {
+    return null
+  }
+}
 type RecapState =
   | { status: 'idle' }
   | { status: 'saving_location' }
@@ -208,13 +378,20 @@ export function ReaderPage() {
   const epubBookRef = useRef<EpubBook | null>(null)
   const renditionRef = useRef<Rendition | null>(null)
   const locationsReadyRef = useRef(false)
+  const savedTargetRef = useRef<SavedReadingTarget | null>(null)
+  const restorationStateRef = useRef<RestorationState>('idle')
+  const userNavigatedRef = useRef(false)
   const currentCfiRef = useRef<string | null>(null)
   const currentChapterRef = useRef<string | null>(null)
   const currentPercentRef = useRef<number>(0)
-  const suppressSaveRef = useRef(false)
+  const suppressSaveCountRef = useRef(0)
   const saveTimerRef = useRef<number | null>(null)
   const pendingPayloadRef = useRef<ReadingProgressUpdate | null>(null)
   const saveSeqRef = useRef(0)
+  const latestCompletedSeqRef = useRef(0)
+  const inFlightSaveAbortRef = useRef<AbortController | null>(null)
+  const lastAppliedThemeRef = useRef<ReaderTheme | null>(null)
+  const lastAppliedFontSizeRef = useRef<number | null>(null)
   const mountedRef = useRef(true)
 
   const [loadAttempt, setLoadAttempt] = useState(0)
@@ -267,6 +444,99 @@ export function ReaderPage() {
     fontSizeRef.current = fontSize
   }, [fontSize])
 
+  const markUserNavigation = useCallback(
+    (source: string) => {
+      userNavigatedRef.current = true
+      if (restorationStateRef.current === 'failed') {
+        restorationStateRef.current = 'ready'
+        console.debug('[InkWhisper:progress] restore:unlocked_by_user', {
+          bookId,
+          source,
+        })
+      }
+    },
+    [bookId],
+  )
+
+  const commitSave = useCallback(
+    (payload: ReadingProgressUpdate, keepalive = false): Promise<void> => {
+      if (!bookId) {
+        return Promise.resolve()
+      }
+
+      // Abort any older in-flight non-keepalive request so it cannot overwrite newer progress.
+      if (inFlightSaveAbortRef.current) {
+        inFlightSaveAbortRef.current.abort()
+        inFlightSaveAbortRef.current = null
+      }
+
+      const controller = keepalive ? null : new AbortController()
+      inFlightSaveAbortRef.current = controller
+
+      if (!keepalive && mountedRef.current) {
+        setSaveState('saving')
+      }
+
+      const seq = ++saveSeqRef.current
+      console.debug('[InkWhisper:progress] save:start', {
+        seq,
+        bookId,
+        cfi: payload.cfi,
+        chapterHref: payload.chapter_href,
+        progressPercent: payload.progress_percent,
+        keepalive,
+      })
+
+      return saveReadingProgress(bookId, payload, keepalive, controller?.signal)
+        .then((saved) => {
+          if (inFlightSaveAbortRef.current === controller) {
+            inFlightSaveAbortRef.current = null
+          }
+          if (seq < latestCompletedSeqRef.current) {
+            console.debug('[InkWhisper:progress] save:stale_ignored', {
+              seq,
+              latestCompletedSeq: latestCompletedSeqRef.current,
+              bookId,
+            })
+            return
+          }
+          latestCompletedSeqRef.current = seq
+          console.debug('[InkWhisper:progress] save:ok', {
+            seq,
+            bookId,
+            cfi: saved.cfi,
+            progressPercent: saved.progress_percent,
+            updatedAt: saved.updated_at,
+          })
+          if (!keepalive && mountedRef.current && seq === saveSeqRef.current) {
+            setSaveState('saved')
+          }
+        })
+        .catch((error: unknown) => {
+          if (inFlightSaveAbortRef.current === controller) {
+            inFlightSaveAbortRef.current = null
+          }
+          if (error instanceof DOMException && error.name === 'AbortError') {
+            console.debug('[InkWhisper:progress] save:aborted', {
+              seq,
+              bookId,
+            })
+            return
+          }
+          console.debug('[InkWhisper:progress] save:error', {
+            seq,
+            bookId,
+            error: error instanceof Error ? error.name : 'unknown',
+          })
+          if (!keepalive && mountedRef.current && seq === saveSeqRef.current) {
+            setSaveState('error')
+          }
+          throw error
+        })
+    },
+    [bookId],
+  )
+
   const flushPendingSave = useCallback(
     (keepalive = false) => {
       if (saveTimerRef.current !== null) {
@@ -279,45 +549,11 @@ export function ReaderPage() {
       }
       pendingPayloadRef.current = null
 
-      if (!keepalive && mountedRef.current) {
-        setSaveState('saving')
-      }
-
-      const seq = ++saveSeqRef.current
-      console.debug('[InkWhisper:progress] save:start', {
-        seq,
-        bookId,
-        cfi: pending.cfi,
-        chapterHref: pending.chapter_href,
-        progressPercent: pending.progress_percent,
-        keepalive,
+      void commitSave(pending, keepalive).catch(() => {
+        // Error state and diagnostic log are already handled inside commitSave.
       })
-
-      saveReadingProgress(bookId, pending, keepalive)
-        .then((saved) => {
-          console.debug('[InkWhisper:progress] save:ok', {
-            seq,
-            bookId,
-            cfi: saved.cfi,
-            progressPercent: saved.progress_percent,
-            updatedAt: saved.updated_at,
-          })
-          if (!keepalive && mountedRef.current) {
-            setSaveState('saved')
-          }
-        })
-        .catch((error: unknown) => {
-          console.debug('[InkWhisper:progress] save:error', {
-            seq,
-            bookId,
-            error: error instanceof Error ? error.name : 'unknown',
-          })
-          if (!keepalive && mountedRef.current) {
-            setSaveState('error')
-          }
-        })
     },
-    [bookId],
+    [bookId, commitSave],
   )
 
   const scheduleSave = useCallback(
@@ -349,6 +585,15 @@ export function ReaderPage() {
     const controller = new AbortController()
     let active = true
 
+    restorationStateRef.current = 'initializing'
+    userNavigatedRef.current = false
+    savedTargetRef.current = null
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    pendingPayloadRef.current = null
+
     Promise.all([
       fetchBook(bookId, controller.signal),
       fetchReadingProgress(bookId, controller.signal),
@@ -374,6 +619,14 @@ export function ReaderPage() {
           initialProgressPercent,
           updatedAt: progress.updated_at,
         })
+
+        savedTargetRef.current = initialCfi
+          ? {
+              cfi: initialCfi,
+              chapterHref: initialChapterHref,
+              progressPercent: initialProgressPercent,
+            }
+          : null
 
         currentCfiRef.current = initialCfi
         currentChapterRef.current = initialChapterHref
@@ -431,9 +684,28 @@ export function ReaderPage() {
     }
 
     const container = viewerRef.current
-    const { epubBuffer, initialCfi, book: loadedBook } = loadState.data
+    const {
+      epubBuffer,
+      initialCfi,
+      initialChapterHref,
+      initialProgressPercent,
+      book: loadedBook,
+    } = loadState.data
     const activeBookId = loadedBook.id
     let cancelled = false
+
+    savedTargetRef.current = initialCfi
+      ? {
+          cfi: initialCfi,
+          chapterHref: initialChapterHref,
+          progressPercent: initialProgressPercent,
+        }
+      : null
+    restorationStateRef.current = 'initializing'
+    userNavigatedRef.current = false
+    suppressSaveCountRef.current = 0
+    lastAppliedThemeRef.current = themeRef.current
+    lastAppliedFontSizeRef.current = fontSizeRef.current
 
     const epubBook = ePub(epubBuffer.slice(0))
     epubBookRef.current = epubBook
@@ -452,7 +724,10 @@ export function ReaderPage() {
     rendition.themes.select(themeRef.current)
     rendition.themes.fontSize(`${fontSizeRef.current}%`)
 
-    let initialRelocationSeen = false
+    let latestObservedCfi: string | null = null
+    let latestObservedChapter: string | null = null
+    let latestObservedPercent: number | null = null
+    let latestObservedAtEnd = false
 
     const handleRelocated = (location: {
       atEnd?: boolean
@@ -481,7 +756,15 @@ export function ReaderPage() {
         nextPercent = 100
       }
 
-      const willSave = initialRelocationSeen && !suppressSaveRef.current
+      latestObservedCfi = cfi
+      latestObservedChapter = nextChapter
+      latestObservedPercent = nextPercent
+      latestObservedAtEnd = reachedEnd
+
+      const restorationState = restorationStateRef.current
+      const suppressCount = suppressSaveCountRef.current
+      const canSave = restorationState === 'ready' && suppressCount === 0
+
       console.debug('[InkWhisper:progress] relocated', {
         bookId: activeBookId,
         cfi,
@@ -490,10 +773,21 @@ export function ReaderPage() {
         rawStartPercentage: location.start?.percentage ?? null,
         locationsReady: locationsReadyRef.current,
         atEnd: reachedEnd,
-        initialRelocationSeen,
-        suppressSave: suppressSaveRef.current,
-        willSave,
+        restorationState,
+        suppressCount,
+        willSave: canSave,
       })
+
+      // Keep saved progress intact in refs/UI while initializing, restoring, or failed.
+      if (restorationState !== 'ready' && !userNavigatedRef.current) {
+        console.debug('[InkWhisper:progress] save:skipped', {
+          bookId: activeBookId,
+          reason: `restoration_${restorationState}`,
+          observedCfi: cfi,
+          savedCfi: savedTargetRef.current?.cfi ?? null,
+        })
+        return
+      }
 
       currentCfiRef.current = cfi
       currentChapterRef.current = nextChapter
@@ -510,13 +804,12 @@ export function ReaderPage() {
         invalidateRecapAudio()
       }
 
-      if (!initialRelocationSeen) {
-        initialRelocationSeen = true
-        return
-      }
-
-      if (suppressSaveRef.current) {
-        suppressSaveRef.current = false
+      if (!canSave) {
+        console.debug('[InkWhisper:progress] save:skipped', {
+          bookId: activeBookId,
+          reason: suppressCount > 0 ? 'suppressed' : `restoration_${restorationState}`,
+          observedCfi: cfi,
+        })
         return
       }
 
@@ -529,8 +822,10 @@ export function ReaderPage() {
 
     const handleKeyUp = (event: KeyboardEvent) => {
       if (event.key === 'ArrowLeft') {
+        markUserNavigation('iframe_arrow_left')
         void rendition.prev()
       } else if (event.key === 'ArrowRight') {
+        markUserNavigation('iframe_arrow_right')
         void rendition.next()
       }
     }
@@ -548,48 +843,380 @@ export function ReaderPage() {
         // Non-fatal: some EPUBs have empty or malformed navigation.
       })
 
-    const displayPromise = initialCfi
-      ? rendition.display(initialCfi).catch((error: unknown) => {
-          console.debug('[InkWhisper:progress] display:fallback', {
-            bookId: activeBookId,
-            initialCfi,
-            error: error instanceof Error ? error.message : 'unknown',
-          })
-          return rendition.display()
-        })
-      : rendition.display()
+    const applyRestoredDisplayState = (
+      cfi: string,
+      chapter: string | null,
+      percent: number,
+      atEnd: boolean,
+    ) => {
+      currentCfiRef.current = cfi
+      currentChapterRef.current = chapter
+      currentPercentRef.current = percent
+      setCurrentCfi(cfi)
+      setChapterHref(chapter)
+      setProgressPercent(percent)
+      if (atEnd || percent >= COMPLETION_THRESHOLD_PERCENT) {
+        setIsBookAtEnd(true)
+      }
+    }
 
-    displayPromise
-      .then(() => {
+    const attemptDisplayTarget = async (
+      targetCfi: string,
+      attemptLabel: string,
+      settleDelayMs: number,
+    ): Promise<{
+      matched: boolean
+      actualCfi: string | null
+      actualPercent: number | null
+      threw: boolean
+    }> => {
+      latestObservedCfi = null
+      latestObservedChapter = null
+      latestObservedPercent = null
+      latestObservedAtEnd = false
+
+      console.debug('[InkWhisper:progress] restore:attempt', {
+        bookId: activeBookId,
+        attempt: attemptLabel,
+        targetCfi,
+        locationsReady: locationsReadyRef.current,
+      })
+
+      suppressSaveCountRef.current += 1
+      let threw = false
+      try {
+        await rendition.display(targetCfi)
+        await waitForLayoutSettle(settleDelayMs)
+      } catch (error: unknown) {
+        threw = true
+        console.debug('[InkWhisper:progress] restore:attempt_error', {
+          bookId: activeBookId,
+          attempt: attemptLabel,
+          targetCfi,
+          error: error instanceof Error ? error.message : 'unknown',
+        })
+      } finally {
+        suppressSaveCountRef.current = Math.max(
+          0,
+          suppressSaveCountRef.current - 1,
+        )
+      }
+
+      if (cancelled || userNavigatedRef.current) {
+        return {
+          matched: false,
+          actualCfi: latestObservedCfi,
+          actualPercent: latestObservedPercent,
+          threw,
+        }
+      }
+
+      const actualCfi = latestObservedCfi ?? getCurrentRenditionCfi(rendition)
+      let actualPercent: number | null = latestObservedPercent
+      if (actualCfi && locationsReadyRef.current) {
+        const computed = clampPercent(
+          epubBook.locations.percentageFromCfi(actualCfi) * 100,
+        )
+        actualPercent = latestObservedAtEnd ? 100 : computed
+      }
+
+      const matched =
+        !threw &&
+        isCfiNearTarget(actualCfi, targetCfi, {
+          actualPercent,
+          targetPercent: initialProgressPercent,
+          locationsReady: locationsReadyRef.current,
+        })
+
+      console.debug('[InkWhisper:progress] restore:verify', {
+        bookId: activeBookId,
+        attempt: attemptLabel,
+        targetCfi,
+        actualCfi,
+        targetPercent: initialProgressPercent,
+        actualPercent,
+        locationsReady: locationsReadyRef.current,
+        matched,
+        threw,
+      })
+
+      return { matched, actualCfi, actualPercent, threw }
+    }
+
+    const initializeReader = async () => {
+      try {
+        await epubBook.ready
         if (cancelled) {
           return
         }
-        setIsReadyToRead(true)
-        return epubBook.locations.generate(1024).then(() => {
-          if (cancelled || !currentCfiRef.current) {
+
+        // Wait a frame so themes/fonts settle before the initial paginated calculation.
+        await waitForLayoutSettle()
+        if (cancelled) {
+          return
+        }
+
+        if (!initialCfi) {
+          console.debug('[InkWhisper:progress] restore:start', {
+            bookId: activeBookId,
+            mode: 'fresh',
+          })
+          suppressSaveCountRef.current += 1
+          try {
+            await rendition.display()
+            await waitForLayoutSettle()
+          } finally {
+            suppressSaveCountRef.current = Math.max(
+              0,
+              suppressSaveCountRef.current - 1,
+            )
+          }
+          if (cancelled) {
+            return
+          }
+          restorationStateRef.current = 'ready'
+          const startCfi = latestObservedCfi ?? getCurrentRenditionCfi(rendition)
+          if (startCfi) {
+            applyRestoredDisplayState(
+              startCfi,
+              latestObservedChapter,
+              latestObservedPercent ?? 0,
+              latestObservedAtEnd,
+            )
+          }
+          console.debug('[InkWhisper:progress] restore:complete', {
+            bookId: activeBookId,
+            mode: 'fresh',
+            cfi: startCfi,
+          })
+          setIsReadyToRead(true)
+
+          await epubBook.locations.generate(1024)
+          if (cancelled) {
             return
           }
           locationsReadyRef.current = true
-          const previousPercent = currentPercentRef.current
+          if (currentCfiRef.current) {
+            const previousPercent = currentPercentRef.current
+            const accuratePercent = clampPercent(
+              epubBook.locations.percentageFromCfi(currentCfiRef.current) * 100,
+            )
+            console.debug('[InkWhisper:progress] locations:ready', {
+              bookId: activeBookId,
+              cfi: currentCfiRef.current,
+              previousPercent,
+              accuratePercent,
+              totalLocations: epubBook.locations.length(),
+            })
+            currentPercentRef.current = accuratePercent
+            setProgressPercent(accuratePercent)
+          }
+          return
+        }
+
+        restorationStateRef.current = 'restoring'
+        console.debug('[InkWhisper:progress] restore:start', {
+          bookId: activeBookId,
+          mode: 'saved_cfi',
+          targetCfi: initialCfi,
+          targetPercent: initialProgressPercent,
+        })
+
+        let restored = false
+        let lastResult: {
+          matched: boolean
+          actualCfi: string | null
+          actualPercent: number | null
+          threw: boolean
+        } = { matched: false, actualCfi: null, actualPercent: null, threw: false }
+
+        for (let attempt = 1; attempt <= MAX_RESTORE_ATTEMPTS; attempt += 1) {
+          if (cancelled || userNavigatedRef.current) {
+            return
+          }
+          lastResult = await attemptDisplayTarget(
+            initialCfi,
+            `pre_locations_${attempt}`,
+            attempt === 1 ? 0 : 80 * attempt,
+          )
+          if (lastResult.matched) {
+            restored = true
+            break
+          }
+        }
+
+        if (cancelled) {
+          return
+        }
+
+        if (restored && lastResult.actualCfi) {
+          restorationStateRef.current = 'ready'
+          applyRestoredDisplayState(
+            lastResult.actualCfi,
+            latestObservedChapter ?? initialChapterHref,
+            lastResult.actualPercent ?? initialProgressPercent,
+            latestObservedAtEnd,
+          )
+          console.debug('[InkWhisper:progress] restore:complete', {
+            bookId: activeBookId,
+            phase: 'pre_locations',
+            targetCfi: initialCfi,
+            actualCfi: lastResult.actualCfi,
+            progressPercent: currentPercentRef.current,
+          })
+        }
+
+        // Make reader visible once initial display attempt completes.
+        setIsReadyToRead(true)
+
+        await epubBook.locations.generate(1024)
+        if (cancelled) {
+          return
+        }
+        locationsReadyRef.current = true
+
+        console.debug('[InkWhisper:progress] locations:ready', {
+          bookId: activeBookId,
+          cfi: currentCfiRef.current,
+          restorationState: restorationStateRef.current,
+          userNavigated: userNavigatedRef.current,
+          totalLocations: epubBook.locations.length(),
+        })
+
+        // If the user already started turning pages, compute exact progress for their position.
+        if (userNavigatedRef.current) {
+          if (currentCfiRef.current) {
+            const accuratePercent = clampPercent(
+              epubBook.locations.percentageFromCfi(currentCfiRef.current) * 100,
+            )
+            currentPercentRef.current = accuratePercent
+            setProgressPercent(accuratePercent)
+          }
+          return
+        }
+
+        // Re-verify pre-locations match now that exact percentage locations exist.
+        if (restored && currentCfiRef.current) {
           const accuratePercent = clampPercent(
             epubBook.locations.percentageFromCfi(currentCfiRef.current) * 100,
           )
-          console.debug('[InkWhisper:progress] locations:ready', {
-            bookId: activeBookId,
-            cfi: currentCfiRef.current,
-            previousPercent,
-            accuratePercent,
-            totalLocations: epubBook.locations.length(),
+          const stillNear = isCfiNearTarget(currentCfiRef.current, initialCfi, {
+            actualPercent: accuratePercent,
+            targetPercent: initialProgressPercent,
+            locationsReady: true,
           })
-          currentPercentRef.current = accuratePercent
-          setProgressPercent(accuratePercent)
+          if (stillNear) {
+            currentPercentRef.current = accuratePercent
+            setProgressPercent(accuratePercent)
+            return
+          }
+          console.debug('[InkWhisper:progress] restore:drift_after_locations', {
+            bookId: activeBookId,
+            targetCfi: initialCfi,
+            actualCfi: currentCfiRef.current,
+            targetPercent: initialProgressPercent,
+            actualPercent: accuratePercent,
+          })
+          restorationStateRef.current = 'restoring'
+          restored = false
+        }
+
+        // Final attempt with locations ready before falling back.
+        const finalAttempt = await attemptDisplayTarget(
+          initialCfi,
+          'post_locations_final',
+          120,
+        )
+        if (cancelled || userNavigatedRef.current) {
+          return
+        }
+
+        if (finalAttempt.matched && finalAttempt.actualCfi) {
+          restorationStateRef.current = 'ready'
+          applyRestoredDisplayState(
+            finalAttempt.actualCfi,
+            latestObservedChapter ?? initialChapterHref,
+            finalAttempt.actualPercent ?? initialProgressPercent,
+            latestObservedAtEnd,
+          )
+          console.debug('[InkWhisper:progress] restore:complete', {
+            bookId: activeBookId,
+            phase: 'post_locations',
+            targetCfi: initialCfi,
+            actualCfi: finalAttempt.actualCfi,
+            progressPercent: currentPercentRef.current,
+          })
+          return
+        }
+
+        // Validated display-only fallback using saved percentage; DB progress stays untouched.
+        let fallbackCfiUsed: string | null = null
+        if (initialProgressPercent > 0 && epubBook.locations.length() > 0) {
+          const candidateCfi = epubBook.locations.cfiFromPercentage(
+            Math.min(0.999, Math.max(0, initialProgressPercent / 100)),
+          )
+          if (candidateCfi) {
+            const candidatePercent = clampPercent(
+              epubBook.locations.percentageFromCfi(candidateCfi) * 100,
+            )
+            if (
+              Math.abs(candidatePercent - initialProgressPercent) <=
+              MAX_FALLBACK_PERCENT_DELTA
+            ) {
+              suppressSaveCountRef.current += 1
+              try {
+                await rendition.display(candidateCfi)
+                await waitForLayoutSettle(60)
+                fallbackCfiUsed = candidateCfi
+              } catch {
+                fallbackCfiUsed = null
+              } finally {
+                suppressSaveCountRef.current = Math.max(
+                  0,
+                  suppressSaveCountRef.current - 1,
+                )
+              }
+            }
+          }
+        }
+
+        if (cancelled || userNavigatedRef.current) {
+          return
+        }
+
+        // Keep saved target intact in DB and UI until user explicitly navigates.
+        restorationStateRef.current = 'failed'
+        currentCfiRef.current = initialCfi
+        currentChapterRef.current = initialChapterHref
+        currentPercentRef.current = initialProgressPercent
+        setCurrentCfi(initialCfi)
+        setChapterHref(initialChapterHref)
+        setProgressPercent(initialProgressPercent)
+
+        console.debug('[InkWhisper:progress] restore:failed', {
+          bookId: activeBookId,
+          targetCfi: initialCfi,
+          targetPercent: initialProgressPercent,
+          lastActualCfi: finalAttempt.actualCfi,
+          lastActualPercent: finalAttempt.actualPercent,
+          fallbackCfiUsed,
+          dbPreserved: true,
         })
-      })
-      .catch(() => {
+      } catch (error: unknown) {
         if (!cancelled) {
+          if (initialCfi) {
+            restorationStateRef.current = 'failed'
+          }
+          console.debug('[InkWhisper:progress] restore:fatal_error', {
+            bookId: activeBookId,
+            error: error instanceof Error ? error.message : 'unknown',
+          })
           setRenderError('Could not render this EPUB file.')
         }
-      })
+      }
+    }
+
+    void initializeReader()
 
     return () => {
       cancelled = true
@@ -599,38 +1226,59 @@ export function ReaderPage() {
       epubBookRef.current = null
       renditionRef.current = null
       locationsReadyRef.current = false
+      restorationStateRef.current = 'idle'
     }
-  }, [loadState, scheduleSave, invalidateRecapAudio])
+  }, [loadState, scheduleSave, invalidateRecapAudio, markUserNavigation])
 
   // Apply theme changes while preserving the exact current EPUB CFI location.
   useEffect(() => {
     const rendition = renditionRef.current
-    if (!rendition) {
+    if (!rendition || lastAppliedThemeRef.current === theme) {
+      return
+    }
+    lastAppliedThemeRef.current = theme
+    rendition.themes.select(theme)
+    if (restorationStateRef.current !== 'ready') {
       return
     }
     const anchorCfi = currentCfiRef.current
-    rendition.themes.select(theme)
     if (anchorCfi) {
-      suppressSaveRef.current = true
-      void rendition.display(anchorCfi).finally(() => {
-        suppressSaveRef.current = false
-      })
+      suppressSaveCountRef.current += 1
+      void rendition
+        .display(anchorCfi)
+        .then(() => waitForLayoutSettle())
+        .finally(() => {
+          suppressSaveCountRef.current = Math.max(
+            0,
+            suppressSaveCountRef.current - 1,
+          )
+        })
     }
   }, [theme])
 
   // Apply font-size changes while preserving the exact current EPUB CFI location.
   useEffect(() => {
     const rendition = renditionRef.current
-    if (!rendition) {
+    if (!rendition || lastAppliedFontSizeRef.current === fontSize) {
+      return
+    }
+    lastAppliedFontSizeRef.current = fontSize
+    rendition.themes.fontSize(`${fontSize}%`)
+    if (restorationStateRef.current !== 'ready') {
       return
     }
     const anchorCfi = currentCfiRef.current
-    rendition.themes.fontSize(`${fontSize}%`)
     if (anchorCfi) {
-      suppressSaveRef.current = true
-      void rendition.display(anchorCfi).finally(() => {
-        suppressSaveRef.current = false
-      })
+      suppressSaveCountRef.current += 1
+      void rendition
+        .display(anchorCfi)
+        .then(() => waitForLayoutSettle())
+        .finally(() => {
+          suppressSaveCountRef.current = Math.max(
+            0,
+            suppressSaveCountRef.current - 1,
+          )
+        })
     }
   }, [fontSize])
 
@@ -651,9 +1299,11 @@ export function ReaderPage() {
       }
       if (event.key === 'ArrowLeft') {
         event.preventDefault()
+        markUserNavigation('window_arrow_left')
         void renditionRef.current.prev()
       } else if (event.key === 'ArrowRight') {
         event.preventDefault()
+        markUserNavigation('window_arrow_right')
         void renditionRef.current.next()
       } else if (event.key === 'Escape') {
         if (recapOpen) {
@@ -667,7 +1317,7 @@ export function ReaderPage() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [loadState.status, tocOpen, recapOpen])
+  }, [loadState.status, tocOpen, recapOpen, markUserNavigation])
 
   useEffect(() => {
     return () => {
@@ -708,14 +1358,17 @@ export function ReaderPage() {
   }
 
   const handlePrevPage = () => {
+    markUserNavigation('button_prev')
     void renditionRef.current?.prev()
   }
 
   const handleNextPage = () => {
+    markUserNavigation('button_next')
     void renditionRef.current?.next()
   }
 
   const handleSelectChapter = (href: string) => {
+    markUserNavigation('toc_select')
     void renditionRef.current?.display(href)
     if (window.innerWidth < 900) {
       setTocOpen(false)
@@ -757,40 +1410,50 @@ export function ReaderPage() {
       return
     }
 
-    // Cancel any debounced save and persist the latest position before requesting recap.
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current)
-      saveTimerRef.current = null
-    }
-    pendingPayloadRef.current = null
-
-    setRecapState({ status: 'saving_location' })
-    setSaveState('saving')
-
-    try {
-      await saveReadingProgress(bookId, {
-        cfi,
-        chapter_href: currentChapterRef.current,
-        progress_percent: currentPercentRef.current,
+    // If restoration did not succeed and we already have a saved target, preserve DB state.
+    if (
+      restorationStateRef.current !== 'ready' &&
+      savedTargetRef.current?.cfi
+    ) {
+      console.debug('[InkWhisper:progress] save:skipped', {
+        bookId,
+        reason: 'recap_restoration_not_ready',
+        restorationState: restorationStateRef.current,
+        savedCfi: savedTargetRef.current.cfi,
       })
-      if (!mountedRef.current || controller.signal.aborted) {
+    } else {
+      // Cancel any debounced save and persist the latest position before requesting recap.
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+      pendingPayloadRef.current = null
+
+      setRecapState({ status: 'saving_location' })
+
+      try {
+        await commitSave({
+          cfi,
+          chapter_href: currentChapterRef.current,
+          progress_percent: currentPercentRef.current,
+        })
+        if (!mountedRef.current || controller.signal.aborted) {
+          return
+        }
+      } catch (error: unknown) {
+        if (!mountedRef.current || controller.signal.aborted) {
+          return
+        }
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Could not save your reading position.'
+        setRecapState({
+          status: 'error',
+          message: `Unable to save your current reading position before recap: ${message}`,
+        })
         return
       }
-      setSaveState('saved')
-    } catch (error: unknown) {
-      if (!mountedRef.current || controller.signal.aborted) {
-        return
-      }
-      setSaveState('error')
-      const message =
-        error instanceof Error
-          ? error.message
-          : 'Could not save your reading position.'
-      setRecapState({
-        status: 'error',
-        message: `Unable to save your current reading position before recap: ${message}`,
-      })
-      return
     }
 
     setRecapState({ status: 'generating' })
@@ -843,39 +1506,48 @@ export function ReaderPage() {
       return
     }
 
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current)
-      saveTimerRef.current = null
-    }
-    pendingPayloadRef.current = null
-
-    setFullRecapState({ status: 'saving_location' })
-    setSaveState('saving')
-
-    try {
-      await saveReadingProgress(bookId, {
-        cfi,
-        chapter_href: currentChapterRef.current,
-        progress_percent: currentPercentRef.current,
+    if (
+      restorationStateRef.current !== 'ready' &&
+      savedTargetRef.current?.cfi
+    ) {
+      console.debug('[InkWhisper:progress] save:skipped', {
+        bookId,
+        reason: 'full_recap_restoration_not_ready',
+        restorationState: restorationStateRef.current,
+        savedCfi: savedTargetRef.current.cfi,
       })
-      if (!mountedRef.current || controller.signal.aborted) {
+    } else {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+      pendingPayloadRef.current = null
+
+      setFullRecapState({ status: 'saving_location' })
+
+      try {
+        await commitSave({
+          cfi,
+          chapter_href: currentChapterRef.current,
+          progress_percent: currentPercentRef.current,
+        })
+        if (!mountedRef.current || controller.signal.aborted) {
+          return
+        }
+      } catch (error: unknown) {
+        if (!mountedRef.current || controller.signal.aborted) {
+          return
+        }
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Could not save your reading position.'
+        setFullRecapState({
+          status: 'error',
+          message: `Unable to save your reading position: ${message}`,
+        })
         return
       }
-      setSaveState('saved')
-    } catch (error: unknown) {
-      if (!mountedRef.current || controller.signal.aborted) {
-        return
-      }
-      setSaveState('error')
-      const message =
-        error instanceof Error
-          ? error.message
-          : 'Could not save your reading position.'
-      setFullRecapState({
-        status: 'error',
-        message: `Unable to save your reading position: ${message}`,
-      })
-      return
     }
 
     setFullRecapState({ status: 'generating' })
