@@ -167,10 +167,9 @@ def test_upload_valid_epub_with_epub3_cover_and_retrieve(books_env) -> None:
     with session_factory() as db:
         stored_book = db.get(Book, uuid.UUID(payload["id"]))
         assert stored_book is not None
-        assert stored_book.stored_file_path.startswith("books/")
+        assert stored_book.stored_file_path == f"books/{payload['id']}/book.epub"
         assert "left-hand" not in stored_book.stored_file_path
-        assert stored_book.cover_path is not None
-        assert stored_book.cover_path.startswith("covers/")
+        assert stored_book.cover_path == f"books/{payload['id']}/cover.png"
         assert (tmp_path / stored_book.stored_file_path).is_file()
         assert (tmp_path / stored_book.cover_path).is_file()
 

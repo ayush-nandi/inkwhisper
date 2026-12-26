@@ -1,11 +1,13 @@
 import logging
+import uuid
 from collections import OrderedDict
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
 from threading import Lock
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -38,9 +40,12 @@ from app.services.sarvam_tts import (
     get_sarvam_tts_client,
 )
 from app.services.storage import (
-    cleanup_stored_files,
-    resolve_storage_path,
-    save_epub_and_cover,
+    EPUB_MEDIA_TYPE,
+    StorageBackend,
+    StorageError,
+    StorageNotFoundError,
+    content_type_for_extension,
+    get_storage_backend,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,14 +65,6 @@ def clear_full_book_recap_cache() -> None:
     """Clear the in-memory full-book recap cache (used by tests)."""
     with _full_book_cache_lock:
         _full_book_recap_cache.clear()
-
-COVER_MEDIA_TYPES: dict[str, str] = {
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
 
 
 async def _read_upload_with_limit(upload: UploadFile, max_bytes: int) -> bytes:
@@ -102,6 +99,7 @@ async def upload_book(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
 ) -> BookResponse:
     """Upload, validate, extract metadata from, and store an EPUB book."""
     try:
@@ -112,21 +110,19 @@ async def upload_book(
         await file.close()
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
+    book_id = uuid.uuid4()
     try:
-        stored = save_epub_and_cover(
+        stored = storage.save_book_files(
+            book_id=book_id,
             epub_bytes=epub_bytes,
             cover_bytes=metadata.cover_bytes,
             cover_extension=metadata.cover_extension,
-            settings=settings,
         )
-    except OSError as exc:
-        logger.exception("Failed to store uploaded EPUB files")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to save uploaded book files.",
-        ) from exc
+    except StorageError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     book = Book(
+        id=book_id,
         title=metadata.title,
         author=metadata.author,
         original_filename=original_filename,
@@ -140,7 +136,7 @@ async def upload_book(
         db.refresh(book)
     except SQLAlchemyError as exc:
         db.rollback()
-        cleanup_stored_files(stored, settings)
+        storage.cleanup_book_files(stored)
         logger.exception("Failed to save book record to database")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -181,9 +177,9 @@ def get_book(
 def get_book_cover(
     book_id: UUID,
     db: Session = Depends(get_db),
-    settings: Settings = Depends(get_settings),
-) -> FileResponse:
-    """Serve the stored cover image for a book."""
+    storage: StorageBackend = Depends(get_storage_backend),
+) -> Response:
+    """Stream the stored cover image from the configured private storage backend."""
     book = db.get(Book, book_id)
     if book is None or not book.cover_path:
         raise HTTPException(
@@ -192,33 +188,30 @@ def get_book_cover(
         )
 
     try:
-        cover_file = resolve_storage_path(book.cover_path, settings)
-    except ValueError as exc:
+        cover_bytes = storage.read_object(book.cover_path)
+    except StorageNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Cover not found.",
         ) from exc
+    except StorageError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
-    if not cover_file.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Cover not found.",
-        )
-
-    media_type = COVER_MEDIA_TYPES.get(
-        cover_file.suffix.lower(),
-        "application/octet-stream",
+    media_type = content_type_for_extension(PurePosixPath(book.cover_path).suffix)
+    return Response(
+        content=cover_bytes,
+        media_type=media_type,
+        headers={"Cache-Control": "private, max-age=3600"},
     )
-    return FileResponse(cover_file, media_type=media_type)
 
 
 @router.get("/{book_id}/file")
 def get_book_file(
     book_id: UUID,
     db: Session = Depends(get_db),
-    settings: Settings = Depends(get_settings),
-) -> FileResponse:
-    """Serve the stored EPUB file inline for reading without exposing paths."""
+    storage: StorageBackend = Depends(get_storage_backend),
+) -> Response:
+    """Stream the stored EPUB inline from the configured private storage backend."""
     book = db.get(Book, book_id)
     if book is None:
         raise HTTPException(
@@ -227,23 +220,22 @@ def get_book_file(
         )
 
     try:
-        epub_file = resolve_storage_path(book.stored_file_path, settings)
-    except ValueError as exc:
+        epub_bytes = storage.read_object(book.stored_file_path)
+    except StorageNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Book file not found.",
         ) from exc
+    except StorageError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
-    if not epub_file.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book file not found.",
-        )
-
-    return FileResponse(
-        epub_file,
-        media_type="application/epub+zip",
-        content_disposition_type="inline",
+    return Response(
+        content=epub_bytes,
+        media_type=EPUB_MEDIA_TYPE,
+        headers={
+            "Content-Disposition": "inline",
+            "Cache-Control": "private, no-store",
+        },
     )
 
 
@@ -318,6 +310,7 @@ def create_book_recap(
     book_id: UUID,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
     sarvam_client: SarvamClient = Depends(get_sarvam_client),
 ) -> RecapResponse:
     """Generate a spoiler-free recap strictly up to the book's saved CFI."""
@@ -337,27 +330,14 @@ def create_book_recap(
         )
 
     try:
-        epub_file = resolve_storage_path(book.stored_file_path, settings)
-    except ValueError as exc:
+        epub_bytes = storage.read_object(book.stored_file_path)
+    except StorageNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Book file not found.",
         ) from exc
-
-    if not epub_file.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book file not found.",
-        )
-
-    try:
-        epub_bytes = epub_file.read_bytes()
-    except OSError as exc:
-        logger.exception("Failed to read stored EPUB for recap")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to read stored book file.",
-        ) from exc
+    except StorageError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     try:
         extracted = extract_text_up_to_cfi(epub_bytes, progress.cfi)
@@ -444,6 +424,7 @@ def create_full_book_recap(
     book_id: UUID,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
     sarvam_client: SarvamClient = Depends(get_sarvam_client),
 ) -> FullBookRecapResponse:
     """Generate a structured full-book recap once a book is marked completed."""
@@ -480,27 +461,14 @@ def create_full_book_recap(
             return cached_response.model_copy(update={"cached": True})
 
     try:
-        epub_file = resolve_storage_path(book.stored_file_path, settings)
-    except ValueError as exc:
+        epub_bytes = storage.read_object(book.stored_file_path)
+    except StorageNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Book file not found.",
         ) from exc
-
-    if not epub_file.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book file not found.",
-        )
-
-    try:
-        epub_bytes = epub_file.read_bytes()
-    except OSError as exc:
-        logger.exception("Failed to read stored EPUB for full-book recap")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to read stored book file.",
-        ) from exc
+    except StorageError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     try:
         extracted = extract_full_book_text(epub_bytes)

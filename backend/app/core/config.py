@@ -1,7 +1,7 @@
 import json
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -26,7 +26,12 @@ class Settings(BaseSettings):
         "http://127.0.0.1:5173",
     ]
     database_url: str | None = None
+    storage_backend: Literal["local", "supabase"] = "local"
     storage_dir: str = "storage"
+    supabase_url: str | None = None
+    supabase_secret_key: str | None = None
+    supabase_storage_bucket: str = "inkwhisper-books"
+    supabase_storage_timeout_seconds: float = 30.0
     max_epub_size_bytes: int = 50 * 1024 * 1024
     sarvam_api_key: str | None = None
     sarvam_model: str = "sarvam-105b"
@@ -69,11 +74,22 @@ class Settings(BaseSettings):
             raise ValueError("max_epub_size_bytes must be a positive integer")
         return value
 
-    @field_validator("sarvam_timeout_seconds", "sarvam_tts_timeout_seconds")
+    @field_validator("storage_backend", mode="before")
+    @classmethod
+    def normalize_storage_backend(cls, value: str) -> str:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator(
+        "sarvam_timeout_seconds",
+        "sarvam_tts_timeout_seconds",
+        "supabase_storage_timeout_seconds",
+    )
     @classmethod
     def validate_sarvam_timeout(cls, value: float) -> float:
         if value <= 0:
-            raise ValueError("Sarvam timeout seconds must be positive")
+            raise ValueError("Timeout seconds must be positive")
         return value
 
     @field_validator(
