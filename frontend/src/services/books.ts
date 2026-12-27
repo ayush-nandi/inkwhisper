@@ -396,3 +396,133 @@ export async function generateFullBookRecapAudio(
     audio_url: resolvedUrl,
   }
 }
+
+export interface ChatSourceReference {
+  chapter_title: string | null
+  chapter_href: string
+  excerpt: string
+  spine_index: number
+  chunk_index: number
+}
+
+export interface ChatMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  sources: ChatSourceReference[]
+  boundary_chapter_href: string | null
+  boundary_progress_percent: number | null
+  boundary_is_completed: boolean
+  created_at: string
+}
+
+export interface ChatHistoryResponse {
+  book_id: string
+  conversation_id: string | null
+  messages: ChatMessage[]
+  is_completed: boolean
+  has_progress: boolean
+  retrieval_mode: string
+  index_status: string
+  chunk_count: number
+}
+
+export interface ChatResponse {
+  book_id: string
+  conversation_id: string
+  user_message: ChatMessage
+  assistant_message: ChatMessage
+  is_completed: boolean
+  boundary_cfi: string
+  boundary_chapter_href: string | null
+  boundary_progress_percent: number
+  retrieval_mode: string
+  passages_used: number
+  history_messages_used: number
+}
+
+export interface ChatClearResponse {
+  book_id: string
+  deleted_messages: number
+}
+
+export async function fetchChatHistory(
+  bookId: string,
+  signal?: AbortSignal,
+): Promise<ChatHistoryResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/chat/history`,
+    {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+      },
+      signal,
+    },
+  )
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to load chat history (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  return (await response.json()) as ChatHistoryResponse
+}
+
+export async function sendChatMessage(
+  bookId: string,
+  question: string,
+  signal?: AbortSignal,
+): Promise<ChatResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/chat`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ question }),
+      signal,
+    },
+  )
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to send message (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  return (await response.json()) as ChatResponse
+}
+
+export async function clearChatHistory(
+  bookId: string,
+  signal?: AbortSignal,
+): Promise<ChatClearResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/chat/history`,
+    {
+      method: 'DELETE',
+      headers: {
+        Accept: 'application/json',
+      },
+      signal,
+    },
+  )
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to clear chat history (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  return (await response.json()) as ChatClearResponse
+}

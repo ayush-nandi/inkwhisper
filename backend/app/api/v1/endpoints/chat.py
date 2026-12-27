@@ -1,0 +1,518 @@
+import json
+import logging
+import time
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import delete, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings, get_settings
+from app.db.session import get_db
+from app.models.book import Book
+from app.models.chat import BookIndexStatus, ChatConversation, ChatMessage
+from app.models.reading_progress import ReadingProgress
+from app.schemas.chat import (
+    BookIndexResponse,
+    ChatClearResponse,
+    ChatHistoryResponse,
+    ChatMessageResponse,
+    ChatRequest,
+    ChatResponse,
+    ChatSourceReference,
+)
+from app.services.epub_text import CfiResolutionError, ReadingBoundary, resolve_reading_boundary
+from app.services.retrieval import (
+    RETRIEVAL_MODE_LEXICAL,
+    RetrievedPassage,
+    ensure_book_indexed,
+    retrieve_spoiler_safe_passages,
+)
+from app.services.sarvam import SarvamClient, SarvamServiceError, get_sarvam_client
+from app.services.storage import (
+    StorageBackend,
+    StorageError,
+    StorageNotFoundError,
+    get_storage_backend,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/books", tags=["chat"])
+
+
+def _deserialize_sources(raw: str | None) -> list[ChatSourceReference]:
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return [ChatSourceReference.model_validate(item) for item in data]
+    except (ValueError, TypeError):
+        return []
+    return []
+
+
+def _to_message_response(msg: ChatMessage) -> ChatMessageResponse:
+    role = "assistant" if msg.role == "assistant" else "user"
+    return ChatMessageResponse(
+        id=msg.id,
+        role=role,
+        content=msg.content,
+        sources=_deserialize_sources(msg.sources_json),
+        boundary_chapter_href=None,
+        boundary_progress_percent=msg.boundary_progress_percent,
+        boundary_is_completed=bool(msg.boundary_is_completed),
+        created_at=msg.created_at,
+    )
+
+
+def _is_message_safe_for_boundary(
+    msg: ChatMessage,
+    *,
+    boundary: ReadingBoundary | None,
+    is_completed: bool,
+) -> bool:
+    """Return True only if a historical message cannot leak unread future content."""
+    if is_completed:
+        return True
+    if boundary is None:
+        return False
+    if msg.boundary_is_completed:
+        return False
+    if msg.boundary_spine_index is None:
+        return False
+    if msg.boundary_spine_index > boundary.spine_index:
+        return False
+    if msg.boundary_spine_index < boundary.spine_index:
+        return True
+    # Same chapter: require char offset <= current boundary char offset.
+    if msg.boundary_char_offset is None:
+        return False
+    return msg.boundary_char_offset <= boundary.char_offset
+
+
+def _load_safe_history_for_context(
+    messages: list[ChatMessage],
+    *,
+    boundary: ReadingBoundary | None,
+    is_completed: bool,
+    max_messages: int,
+) -> list[tuple[str, str]]:
+    """Filter persisted history so moving backward never leaks later-position messages."""
+    safe_turns: list[tuple[str, str]] = []
+    for msg in messages:
+        if _is_message_safe_for_boundary(msg, boundary=boundary, is_completed=is_completed):
+            safe_turns.append((msg.role, msg.content))
+    if max_messages <= 0:
+        return []
+    return safe_turns[-max_messages:]
+
+
+def _format_passage_label(passage: RetrievedPassage) -> str:
+    if passage.chapter_title:
+        return f"Chapter: {passage.chapter_title}"
+    return f"Source section ({passage.chapter_href})"
+
+
+def _get_or_create_conversation(db: Session, book_id: UUID) -> ChatConversation:
+    conversation = db.scalar(
+        select(ChatConversation).where(ChatConversation.book_id == book_id)
+    )
+    if conversation is None:
+        conversation = ChatConversation(book_id=book_id)
+        db.add(conversation)
+        db.flush()
+    return conversation
+
+
+@router.post("/{book_id}/index", response_model=BookIndexResponse)
+def index_book_content(
+    book_id: UUID,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
+) -> BookIndexResponse:
+    """Build or retry the persistent retrieval index for a book."""
+    book = db.get(Book, book_id)
+    if book is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book not found.",
+        )
+
+    try:
+        epub_bytes = storage.read_object(book.stored_file_path)
+    except StorageNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book file not found.",
+        ) from exc
+    except StorageError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    try:
+        index_status = ensure_book_indexed(db, book, epub_bytes, settings, force=False)
+    except CfiResolutionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Could not index EPUB content: {exc.message}",
+        ) from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save book search index.",
+        ) from exc
+
+    return BookIndexResponse(
+        book_id=index_status.book_id,
+        status=index_status.status,
+        retrieval_mode=index_status.retrieval_mode,
+        embedding_model=index_status.embedding_model,
+        chunk_count=index_status.chunk_count,
+        error_message=index_status.error_message,
+        indexed_at=index_status.indexed_at,
+    )
+
+
+@router.get("/{book_id}/chat/history", response_model=ChatHistoryResponse)
+def get_chat_history(
+    book_id: UUID,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> ChatHistoryResponse:
+    """Return persisted conversation history and chat status for a book."""
+    book = db.get(Book, book_id)
+    if book is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book not found.",
+        )
+
+    progress = db.scalar(
+        select(ReadingProgress).where(ReadingProgress.book_id == book_id)
+    )
+    has_progress = progress is not None and bool(progress.cfi.strip())
+    is_completed = (
+        has_progress
+        and progress is not None
+        and progress.progress_percent >= settings.book_completion_threshold_percent
+    )
+
+    index_row = db.get(BookIndexStatus, book_id)
+    conversation = db.scalar(
+        select(ChatConversation).where(ChatConversation.book_id == book_id)
+    )
+    messages: list[ChatMessageResponse] = []
+    if conversation is not None:
+        rows = db.scalars(
+            select(ChatMessage)
+            .where(
+                ChatMessage.conversation_id == conversation.id,
+                ChatMessage.book_id == book_id,
+            )
+            .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+        ).all()
+        messages = [_to_message_response(row) for row in rows]
+
+    return ChatHistoryResponse(
+        book_id=book_id,
+        conversation_id=conversation.id if conversation is not None else None,
+        messages=messages,
+        is_completed=is_completed,
+        has_progress=has_progress,
+        retrieval_mode=(
+            index_row.retrieval_mode if index_row is not None else RETRIEVAL_MODE_LEXICAL
+        ),
+        index_status=index_row.status if index_row is not None else "pending",
+        chunk_count=index_row.chunk_count if index_row is not None else 0,
+    )
+
+
+@router.delete("/{book_id}/chat/history", response_model=ChatClearResponse)
+def clear_chat_history(
+    book_id: UUID,
+    db: Session = Depends(get_db),
+) -> ChatClearResponse:
+    """Clear persisted conversation history for a book."""
+    book = db.get(Book, book_id)
+    if book is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book not found.",
+        )
+
+    conversation = db.scalar(
+        select(ChatConversation).where(ChatConversation.book_id == book_id)
+    )
+    if conversation is None:
+        return ChatClearResponse(book_id=book_id, deleted_messages=0)
+
+    try:
+        result = db.execute(
+            delete(ChatMessage).where(
+                ChatMessage.conversation_id == conversation.id,
+                ChatMessage.book_id == book_id,
+            )
+        )
+        deleted_count = int(result.rowcount or 0)
+        conversation.updated_at = datetime.now(timezone.utc)
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Failed to clear chat history")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to clear chat history.",
+        ) from exc
+
+    return ChatClearResponse(book_id=book_id, deleted_messages=deleted_count)
+
+
+@router.post("/{book_id}/chat", response_model=ChatResponse)
+def chat_with_book(
+    book_id: UUID,
+    payload: ChatRequest,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
+    sarvam_client: SarvamClient = Depends(get_sarvam_client),
+) -> ChatResponse:
+    """Answer a reader's question strictly within their persisted reading position."""
+    started_at = time.perf_counter()
+
+    if len(payload.question) > settings.chat_max_question_chars:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Question must be {settings.chat_max_question_chars} characters or fewer.",
+        )
+
+    # 1. Validate book.
+    book = db.get(Book, book_id)
+    if book is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book not found.",
+        )
+
+    # 2. Retrieve persisted reading progress (never trust client completion/boundary).
+    progress = db.scalar(
+        select(ReadingProgress).where(ReadingProgress.book_id == book_id)
+    )
+    if progress is None or not progress.cfi.strip():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No saved reading progress found for this book. Open a page first.",
+        )
+
+    is_completed = (
+        progress.progress_percent >= settings.book_completion_threshold_percent
+    )
+
+    # 3. Check whether we need EPUB bytes (always for unfinished boundary resolution,
+    #    or when the book index isn't ready yet).
+    index_row = db.get(BookIndexStatus, book_id)
+    needs_indexing = (
+        index_row is None
+        or index_row.status != "ready"
+        or index_row.chunk_count <= 0
+    )
+    epub_bytes: bytes | None = None
+    if needs_indexing or not is_completed:
+        try:
+            epub_bytes = storage.read_object(book.stored_file_path)
+        except StorageNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Book file not found.",
+            ) from exc
+        except StorageError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    # 4. Ensure book chunks are indexed (handles pre-Milestone-8 books & retries failures).
+    if needs_indexing:
+        assert epub_bytes is not None
+        try:
+            index_row = ensure_book_indexed(db, book, epub_bytes, settings)
+        except CfiResolutionError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Could not index book content: {exc.message}",
+            ) from exc
+        except SQLAlchemyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to prepare book search index.",
+            ) from exc
+
+    # 5. Determine exact spoiler boundary for unfinished books.
+    boundary: ReadingBoundary | None = None
+    if not is_completed:
+        assert epub_bytes is not None
+        try:
+            boundary = resolve_reading_boundary(epub_bytes, progress.cfi)
+        except CfiResolutionError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Could not resolve saved reading location: {exc.message}",
+            ) from exc
+
+    # 6. Retrieve strictly bounded passages (boundary applied BEFORE ranking).
+    passages = retrieve_spoiler_safe_passages(
+        db,
+        book_id=book_id,
+        question=payload.question,
+        boundary=boundary,
+        is_completed=is_completed,
+        max_passages=settings.chat_max_passages,
+        max_context_chars=settings.chat_max_context_chars,
+    )
+
+    # 7. Load safe recent conversation context (filtering out later-position messages).
+    conversation = db.scalar(
+        select(ChatConversation).where(ChatConversation.book_id == book_id)
+    )
+    prior_messages: list[ChatMessage] = []
+    if conversation is not None:
+        prior_messages = list(
+            db.scalars(
+                select(ChatMessage)
+                .where(
+                    ChatMessage.conversation_id == conversation.id,
+                    ChatMessage.book_id == book_id,
+                )
+                .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+            ).all()
+        )
+
+    safe_history = _load_safe_history_for_context(
+        prior_messages,
+        boundary=boundary,
+        is_completed=is_completed,
+        max_messages=settings.chat_max_history_messages,
+    )
+
+    # 8. Generate grounded answer using existing Sarvam service.
+    llm_started_at = time.perf_counter()
+    try:
+        answer = sarvam_client.generate_chat_answer(
+            question=payload.question,
+            title=book.title,
+            author=book.author,
+            passages=[
+                (_format_passage_label(p), p.content) for p in passages
+            ],
+            history=safe_history,
+            is_completed=is_completed,
+        )
+    except SarvamServiceError as exc:
+        logger.warning(
+            "Book chat LLM failed (book_id=%s, status=%d, llm_ms=%d, total_ms=%d)",
+            book_id,
+            exc.status_code,
+            int(round((time.perf_counter() - llm_started_at) * 1000)),
+            int(round((time.perf_counter() - started_at) * 1000)),
+        )
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    llm_ms = int(round((time.perf_counter() - llm_started_at) * 1000))
+
+    sources = [
+        ChatSourceReference(
+            chapter_title=p.chapter_title,
+            chapter_href=p.chapter_href,
+            excerpt=p.excerpt,
+            spine_index=p.spine_index,
+            chunk_index=p.chunk_index,
+        )
+        for p in passages
+    ]
+    sources_json = json.dumps([s.model_dump() for s in sources], ensure_ascii=False)
+
+    # 9. Persist both messages with exact boundary metadata.
+    boundary_spine = boundary.spine_index if boundary is not None else None
+    boundary_char = boundary.char_offset if boundary is not None else None
+    boundary_chapter = (
+        boundary.chapter_href if boundary is not None else progress.chapter_href
+    )
+
+    try:
+        if conversation is None:
+            conversation = _get_or_create_conversation(db, book_id)
+        now = datetime.now(timezone.utc)
+        user_msg = ChatMessage(
+            conversation_id=conversation.id,
+            book_id=book_id,
+            role="user",
+            content=payload.question,
+            sources_json=None,
+            boundary_cfi=progress.cfi,
+            boundary_spine_index=boundary_spine,
+            boundary_char_offset=boundary_char,
+            boundary_progress_percent=progress.progress_percent,
+            boundary_is_completed=is_completed,
+            created_at=now,
+        )
+        assistant_msg = ChatMessage(
+            conversation_id=conversation.id,
+            book_id=book_id,
+            role="assistant",
+            content=answer,
+            sources_json=sources_json,
+            boundary_cfi=progress.cfi,
+            boundary_spine_index=boundary_spine,
+            boundary_char_offset=boundary_char,
+            boundary_progress_percent=progress.progress_percent,
+            boundary_is_completed=is_completed,
+            created_at=now + timedelta(microseconds=1),
+        )
+        db.add(user_msg)
+        db.add(assistant_msg)
+        conversation.updated_at = now
+        db.commit()
+        db.refresh(user_msg)
+        db.refresh(assistant_msg)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Failed to persist chat messages")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save chat conversation.",
+        ) from exc
+
+    retrieval_mode = (
+        index_row.retrieval_mode if index_row is not None else RETRIEVAL_MODE_LEXICAL
+    )
+    logger.info(
+        "Book chat complete (book_id=%s, completed=%s, retrieval_mode=%s, "
+        "passages_used=%d, history_used=%d, llm_ms=%d, total_ms=%d)",
+        book_id,
+        is_completed,
+        retrieval_mode,
+        len(passages),
+        len(safe_history),
+        llm_ms,
+        int(round((time.perf_counter() - started_at) * 1000)),
+    )
+
+    user_resp = _to_message_response(user_msg).model_copy(
+        update={"boundary_chapter_href": boundary_chapter}
+    )
+    assistant_resp = _to_message_response(assistant_msg).model_copy(
+        update={"boundary_chapter_href": boundary_chapter}
+    )
+
+    return ChatResponse(
+        book_id=book_id,
+        conversation_id=conversation.id,
+        user_message=user_resp,
+        assistant_message=assistant_resp,
+        is_completed=is_completed,
+        boundary_cfi=progress.cfi,
+        boundary_chapter_href=boundary_chapter,
+        boundary_progress_percent=progress.progress_percent,
+        retrieval_mode=retrieval_mode,
+        passages_used=len(passages),
+        history_messages_used=len(safe_history),
+    )

@@ -92,6 +92,23 @@ class ExtractedFullBookText:
 
 
 @dataclass(frozen=True)
+class IndexedChapter:
+    spine_index: int
+    chapter_href: str
+    chapter_title: str | None
+    text: str
+
+
+@dataclass(frozen=True)
+class ReadingBoundary:
+    cfi: str
+    spine_index: int
+    chapter_href: str
+    char_offset: int
+    prefix_text: str
+
+
+@dataclass(frozen=True)
 class _ManifestEntry:
     href: str
     media_type: str
@@ -786,4 +803,332 @@ def extract_full_book_text(epub_bytes: bytes) -> ExtractedFullBookText:
         text=combined,
         chapters_included=len(sections),
         characters_extracted=len(combined),
+    )
+
+
+def _normalize_nav_href(raw_href: str, *, base_dir: str) -> str:
+    """Normalize a TOC/NCX href relative to OPF directory without fragment."""
+    no_frag = raw_href.split("#", 1)[0].strip()
+    if not no_frag:
+        return ""
+    try:
+        return _normalize_archive_path(no_frag, base_dir=base_dir).lower()
+    except InvalidEpubError:
+        return no_frag.lstrip("./").lstrip("/").lower()
+
+
+def _extract_toc_titles(
+    archive: zipfile.ZipFile,
+    namelist: set[str],
+    opf_dir: str,
+    manifest: dict[str, _ManifestEntry],
+) -> dict[str, str]:
+    """Extract best-effort chapter titles from EPUB 3 nav or EPUB 2 NCX."""
+    titles: dict[str, str] = {}
+
+    # 1. Prefer EPUB 3 nav document.
+    for entry in manifest.values():
+        if "nav" not in entry.properties or entry.media_type not in READABLE_MEDIA_TYPES:
+            continue
+        try:
+            nav_path = _normalize_archive_path(entry.href, base_dir=opf_dir)
+            if nav_path not in namelist:
+                continue
+            nav_bytes = _read_zip_member_limited(archive, nav_path, MAX_CHAPTER_XML_BYTES)
+            nav_root = _parse_xhtml_safely(nav_bytes, entry.href)
+            nav_dir = posixpath.dirname(nav_path)
+            for elem in nav_root.iter():
+                if _local_name(elem.tag) == "a":
+                    href = elem.attrib.get("href", "").strip()
+                    label = " ".join("".join(elem.itertext()).split())
+                    if href and label:
+                        key = _normalize_nav_href(href, base_dir=nav_dir)
+                        if key and key not in titles:
+                            titles[key] = label[:500]
+        except (InvalidEpubError, CfiResolutionError):
+            continue
+
+    # 2. Fall back to EPUB 2 NCX when available.
+    if not titles:
+        for entry in manifest.values():
+            if entry.media_type != "application/x-dtbncx+xml":
+                continue
+            try:
+                ncx_path = _normalize_archive_path(entry.href, base_dir=opf_dir)
+                if ncx_path not in namelist:
+                    continue
+                ncx_bytes = _read_zip_member_limited(archive, ncx_path, MAX_CHAPTER_XML_BYTES)
+                ncx_root = _parse_xml_safely(ncx_bytes, entry.href)
+                ncx_dir = posixpath.dirname(ncx_path)
+                for nav_point in ncx_root.iter():
+                    if _local_name(nav_point.tag) != "navPoint":
+                        continue
+                    label_text = ""
+                    src_href = ""
+                    for child in nav_point:
+                        cname = _local_name(child.tag)
+                        if cname == "navLabel":
+                            for sub in child:
+                                if _local_name(sub.tag) == "text" and sub.text:
+                                    label_text = " ".join(sub.text.split())
+                        elif cname == "content":
+                            src_href = child.attrib.get("src", "").strip()
+                    if src_href and label_text:
+                        key = _normalize_nav_href(src_href, base_dir=ncx_dir)
+                        if key and key not in titles:
+                            titles[key] = label_text[:500]
+            except (InvalidEpubError, CfiResolutionError):
+                continue
+
+    return titles
+
+
+def _extract_heading_title(chapter_root: ET.Element) -> str | None:
+    """Best-effort heading from the chapter itself (h1/h2/h3)."""
+    for target_tag in ("h1", "h2", "h3"):
+        for elem in chapter_root.iter():
+            if _local_name(elem.tag) == target_tag:
+                label = " ".join("".join(elem.itertext()).split())
+                if label:
+                    return label[:500]
+    return None
+
+
+def extract_indexed_chapters(epub_bytes: bytes) -> list[IndexedChapter]:
+    """Extract readable linear EPUB chapters with exact spine indices and titles."""
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(epub_bytes), "r")
+    except zipfile.BadZipFile as exc:
+        raise CfiResolutionError("Stored EPUB archive could not be opened.") from exc
+
+    with archive:
+        namelist = set(archive.namelist())
+        if "META-INF/container.xml" not in namelist:
+            raise CfiResolutionError("EPUB is missing META-INF/container.xml.")
+
+        try:
+            container_bytes = _read_zip_member_limited(
+                archive, "META-INF/container.xml", MAX_CHAPTER_XML_BYTES
+            )
+            container_root = _parse_xml_safely(container_bytes, "container.xml")
+        except InvalidEpubError as exc:
+            raise CfiResolutionError(exc.message) from exc
+
+        opf_raw_path: str | None = None
+        for elem in container_root.iter():
+            if _local_name(elem.tag) == "rootfile":
+                candidate = elem.attrib.get("full-path")
+                if candidate:
+                    opf_raw_path = candidate
+                    break
+
+        if not opf_raw_path:
+            raise CfiResolutionError("EPUB container.xml does not specify a rootfile.")
+
+        try:
+            opf_path = _normalize_archive_path(opf_raw_path)
+            if opf_path not in namelist:
+                raise CfiResolutionError("EPUB OPF package document not found.")
+            opf_bytes = _read_zip_member_limited(archive, opf_path, MAX_CHAPTER_XML_BYTES)
+            opf_root = _parse_xml_safely(opf_bytes, "OPF package document")
+        except InvalidEpubError as exc:
+            raise CfiResolutionError(exc.message) from exc
+
+        manifest: dict[str, _ManifestEntry] = {}
+        ordered_spine: list[tuple[int, str, bool]] = []
+
+        for child in opf_root:
+            name = _local_name(child.tag)
+            if name == "manifest":
+                for item in child:
+                    if _local_name(item.tag) == "item":
+                        item_id = item.attrib.get("id", "").strip()
+                        href = item.attrib.get("href", "").strip()
+                        media_type = item.attrib.get("media-type", "").strip().lower()
+                        props = frozenset(
+                            p.strip().lower()
+                            for p in item.attrib.get("properties", "").split()
+                            if p.strip()
+                        )
+                        if item_id and href:
+                            manifest[item_id] = _ManifestEntry(
+                                href=href,
+                                media_type=media_type,
+                                properties=props,
+                            )
+            elif name == "spine":
+                s_idx = 0
+                for itemref in child:
+                    if _local_name(itemref.tag) == "itemref":
+                        idref = itemref.attrib.get("idref", "").strip()
+                        linear = itemref.attrib.get("linear", "yes").strip().lower() != "no"
+                        if idref:
+                            ordered_spine.append((s_idx, idref, linear))
+                        s_idx += 1
+
+        opf_dir = posixpath.dirname(opf_path)
+        toc_titles = _extract_toc_titles(archive, namelist, opf_dir, manifest)
+        chapters: list[IndexedChapter] = []
+
+        for spine_idx, idref, is_linear in ordered_spine:
+            if not is_linear:
+                continue
+            entry = manifest.get(idref)
+            if entry is None or not _is_readable_story_entry(entry):
+                continue
+            try:
+                chapter_path = _normalize_archive_path(entry.href, base_dir=opf_dir)
+                if chapter_path not in namelist:
+                    continue
+                chapter_bytes = _read_zip_member_limited(
+                    archive, chapter_path, MAX_CHAPTER_XML_BYTES
+                )
+            except InvalidEpubError:
+                continue
+
+            chapter_root = _parse_xhtml_safely(chapter_bytes, entry.href)
+            chunks: list[str] = []
+            _emit_full_element_text(chapter_root, chunks)
+            normalized = _normalize_readable_text("".join(chunks))
+            if not normalized:
+                continue
+
+            norm_key = chapter_path.lower()
+            title = toc_titles.get(norm_key) or _extract_heading_title(chapter_root)
+            chapters.append(
+                IndexedChapter(
+                    spine_index=spine_idx,
+                    chapter_href=entry.href,
+                    chapter_title=title,
+                    text=normalized,
+                )
+            )
+
+        return chapters
+
+
+def resolve_reading_boundary(epub_bytes: bytes, cfi: str) -> ReadingBoundary:
+    """Resolve an EPUB CFI to exact (spine_index, chapter_href, char_offset, prefix_text).
+
+    Uses the exact same package/document resolution and text normalization as
+    `extract_indexed_chapters` so chunk spoiler boundaries cannot drift.
+    """
+    package_steps, document_steps = _parse_epub_cfi(cfi)
+
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(epub_bytes), "r")
+    except zipfile.BadZipFile as exc:
+        raise CfiResolutionError("Stored EPUB archive could not be opened.") from exc
+
+    with archive:
+        namelist = set(archive.namelist())
+        if "META-INF/container.xml" not in namelist:
+            raise CfiResolutionError("EPUB is missing META-INF/container.xml.")
+
+        try:
+            container_bytes = _read_zip_member_limited(
+                archive, "META-INF/container.xml", MAX_CHAPTER_XML_BYTES
+            )
+            container_root = _parse_xml_safely(container_bytes, "container.xml")
+        except InvalidEpubError as exc:
+            raise CfiResolutionError(exc.message) from exc
+
+        opf_raw_path: str | None = None
+        for elem in container_root.iter():
+            if _local_name(elem.tag) == "rootfile":
+                candidate = elem.attrib.get("full-path")
+                if candidate:
+                    opf_raw_path = candidate
+                    break
+
+        if not opf_raw_path:
+            raise CfiResolutionError("EPUB container.xml does not specify a rootfile.")
+
+        try:
+            opf_path = _normalize_archive_path(opf_raw_path)
+            if opf_path not in namelist:
+                raise CfiResolutionError("EPUB OPF package document not found.")
+            opf_bytes = _read_zip_member_limited(archive, opf_path, MAX_CHAPTER_XML_BYTES)
+            opf_root = _parse_xml_safely(opf_bytes, "OPF package document")
+        except InvalidEpubError as exc:
+            raise CfiResolutionError(exc.message) from exc
+
+        manifest: dict[str, _ManifestEntry] = {}
+        for child in opf_root:
+            if _local_name(child.tag) == "manifest":
+                for item in child:
+                    if _local_name(item.tag) == "item":
+                        item_id = item.attrib.get("id", "").strip()
+                        href = item.attrib.get("href", "").strip()
+                        media_type = item.attrib.get("media-type", "").strip().lower()
+                        props = frozenset(
+                            p.strip().lower()
+                            for p in item.attrib.get("properties", "").split()
+                            if p.strip()
+                        )
+                        if item_id and href:
+                            manifest[item_id] = _ManifestEntry(
+                                href=href,
+                                media_type=media_type,
+                                properties=props,
+                            )
+
+        target_spine_index, target_idref, _ = _resolve_spine_item_from_package(
+            opf_root, package_steps
+        )
+        if target_idref not in manifest:
+            raise CfiResolutionError(
+                "EPUB CFI references a spine item missing from the manifest."
+            )
+
+        opf_dir = posixpath.dirname(opf_path)
+        target_entry = manifest[target_idref]
+        try:
+            target_archive_path = _normalize_archive_path(
+                target_entry.href, base_dir=opf_dir
+            )
+        except InvalidEpubError as exc:
+            raise CfiResolutionError(exc.message) from exc
+
+        if target_archive_path not in namelist:
+            raise CfiResolutionError(
+                "EPUB CFI target chapter file was not found in the archive."
+            )
+
+        if target_entry.media_type not in READABLE_MEDIA_TYPES:
+            raise CfiResolutionError(
+                "Saved reading location does not point to a readable XHTML chapter."
+            )
+
+        try:
+            target_bytes = _read_zip_member_limited(
+                archive, target_archive_path, MAX_CHAPTER_XML_BYTES
+            )
+        except InvalidEpubError as exc:
+            raise CfiResolutionError(exc.message) from exc
+
+        target_root = _parse_xhtml_safely(target_bytes, target_entry.href)
+        doc_path, text_slot, char_offset = _resolve_document_target(
+            target_root, document_steps
+        )
+
+        if "nav" in target_entry.properties:
+            prefix_text = ""
+        else:
+            prefix_chunks: list[str] = []
+            _emit_prefix_text(
+                target_root,
+                doc_path,
+                text_slot,
+                char_offset,
+                prefix_chunks,
+            )
+            prefix_text = _normalize_readable_text("".join(prefix_chunks))
+
+    return ReadingBoundary(
+        cfi=cfi.strip(),
+        spine_index=target_spine_index,
+        chapter_href=target_entry.href,
+        char_offset=len(prefix_text),
+        prefix_text=prefix_text,
     )

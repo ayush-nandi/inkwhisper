@@ -5,6 +5,7 @@ import ePub, {
 } from 'epubjs'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
+import { BookChatDrawer } from '../components/BookChatDrawer'
 import {
   ApiError,
   fetchBook,
@@ -453,6 +454,7 @@ export function ReaderPage() {
   const [isReadyToRead, setIsReadyToRead] = useState(false)
   const [renderError, setRenderError] = useState<string | null>(null)
   const [recapOpen, setRecapOpen] = useState(false)
+  const [chatOpen, setChatOpen] = useState(false)
   const [recapMode, setRecapMode] = useState<RecapMode>('partial')
   const [recapState, setRecapState] = useState<RecapState>({ status: 'idle' })
   const [fullRecapState, setFullRecapState] = useState<FullBookRecapState>({
@@ -748,6 +750,7 @@ export function ReaderPage() {
         setIsBookAtEnd(initialProgressPercent >= COMPLETION_THRESHOLD_PERCENT)
         setSaveState(progress.has_progress ? 'saved' : 'idle')
         setRecapOpen(false)
+        setChatOpen(false)
         setRecapState({ status: 'idle' })
         setFullRecapState({ status: 'idle' })
         setRecapAudioState({ status: 'idle' })
@@ -1420,7 +1423,9 @@ export function ReaderPage() {
         markUserNavigation('window_arrow_right')
         void renditionRef.current.next()
       } else if (event.key === 'Escape') {
-        if (recapOpen) {
+        if (chatOpen) {
+          setChatOpen(false)
+        } else if (recapOpen) {
           handleCloseRecap()
         } else if (tocOpen) {
           setTocOpen(false)
@@ -1429,7 +1434,7 @@ export function ReaderPage() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [loadState.status, tocOpen, recapOpen, markUserNavigation, handleCloseRecap])
+  }, [loadState.status, tocOpen, recapOpen, chatOpen, markUserNavigation, handleCloseRecap])
 
   useEffect(() => {
     return () => {
@@ -1496,10 +1501,51 @@ export function ReaderPage() {
     setLoadAttempt((previous) => previous + 1)
   }
 
+  const handleToggleChat = () => {
+    setChatOpen((open) => {
+      const next = !open
+      if (next) {
+        handleCloseRecap()
+        if (window.innerWidth < 900) {
+          setTocOpen(false)
+        }
+      }
+      return next
+    })
+  }
+
+  const saveProgressBeforeChat = useCallback(async () => {
+    if (!bookId) {
+      return
+    }
+    const cfi = currentCfiRef.current
+    if (!cfi) {
+      return
+    }
+    // Preserve saved DB position if reader restoration did not succeed.
+    if (
+      restorationStateRef.current !== 'ready' &&
+      savedTargetRef.current?.cfi
+    ) {
+      return
+    }
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    pendingPayloadRef.current = null
+    await commitSave({
+      cfi,
+      chapter_href: currentChapterRef.current,
+      progress_percent: currentPercentRef.current,
+    })
+  }, [bookId, commitSave])
+
   const handleRequestRecap = async () => {
     if (!bookId) {
       return
     }
+    setChatOpen(false)
     recapAbortRef.current?.abort()
     const controller = new AbortController()
     recapAbortRef.current = controller
@@ -1598,6 +1644,7 @@ export function ReaderPage() {
     if (!bookId) {
       return
     }
+    setChatOpen(false)
     // Reopen an already-loaded full-book recap without hitting the backend again.
     if (fullRecapState.status === 'ready' && !fullRecapInFlightRef.current) {
       setRecapMode('full')
@@ -2167,6 +2214,16 @@ export function ReaderPage() {
 
           <button
             type="button"
+            className="reader-btn"
+            onClick={handleToggleChat}
+            disabled={!isReadyToRead}
+            aria-expanded={chatOpen}
+          >
+            Chat
+          </button>
+
+          <button
+            type="button"
             className="reader-btn reader-btn-primary"
             onClick={() => void handleRequestRecap()}
             disabled={!isReadyToRead || isRecapBusy || isFullRecapBusy}
@@ -2608,6 +2665,16 @@ export function ReaderPage() {
               )}
             </div>
           </aside>
+        )}
+
+        {chatOpen && (
+          <BookChatDrawer
+            bookId={book.id}
+            isCompleted={isBookCompleted}
+            isReadyToRead={isReadyToRead}
+            onSaveProgressBeforeChat={saveProgressBeforeChat}
+            onClose={() => setChatOpen(false)}
+          />
         )}
       </div>
 

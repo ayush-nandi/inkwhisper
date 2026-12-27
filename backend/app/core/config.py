@@ -57,6 +57,13 @@ class Settings(BaseSettings):
     sarvam_tts_max_chars_per_chunk: int = 2400
     sarvam_tts_max_chunks: int = 8
     sarvam_tts_max_concurrency: int = 3
+    chat_chunk_target_chars: int = 1000
+    chat_chunk_max_chars: int = 1400
+    chat_max_passages: int = 6
+    chat_max_context_chars: int = 14000
+    chat_max_history_messages: int = 8
+    chat_max_question_chars: int = 2000
+    chat_max_tokens: int = 2048
 
     @property
     def storage_path(self) -> Path:
@@ -117,6 +124,13 @@ class Settings(BaseSettings):
         "sarvam_tts_max_chunks",
         "sarvam_tts_max_concurrency",
         "supabase_signed_url_expires_seconds",
+        "chat_chunk_target_chars",
+        "chat_chunk_max_chars",
+        "chat_max_passages",
+        "chat_max_context_chars",
+        "chat_max_history_messages",
+        "chat_max_question_chars",
+        "chat_max_tokens",
     )
     @classmethod
     def validate_positive_recap_limits(cls, value: int) -> int:

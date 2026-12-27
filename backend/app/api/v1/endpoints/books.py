@@ -36,6 +36,7 @@ from app.services.epub_text import (
     extract_full_book_text,
     extract_text_up_to_cfi,
 )
+from app.services.retrieval import ensure_book_indexed
 from app.services.sarvam import (
     SarvamClient,
     SarvamServiceError,
@@ -247,6 +248,15 @@ async def upload_book(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to save book metadata.",
         ) from exc
+
+    # Best-effort indexing on upload; failures remain retryable from chat/index endpoints.
+    try:
+        ensure_book_indexed(db, book, epub_bytes, settings)
+    except Exception:
+        logger.warning(
+            "Initial chat indexing failed after upload; will retry lazily (book_id=%s)",
+            book.id,
+        )
 
     return BookResponse.from_book(book, settings.api_v1_prefix)
 
