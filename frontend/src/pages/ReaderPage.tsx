@@ -1708,6 +1708,11 @@ export function ReaderPage() {
           })
           if (!mountedRef.current || controller.signal.aborted) {
             if (timedOut && mountedRef.current) {
+              console.debug('[InkWhisper:fullAudio] text_recap:timeout', {
+                bookId,
+                timeoutOrigin: 'client_abort_save_location',
+                timeoutMs: FULL_RECAP_TIMEOUT_MS,
+              })
               setFullRecapState({
                 status: 'error',
                 message: 'Full-book recap request timed out while confirming your reading position. Please retry.',
@@ -1718,6 +1723,11 @@ export function ReaderPage() {
         } catch (error: unknown) {
           if (!mountedRef.current || controller.signal.aborted) {
             if (timedOut && mountedRef.current) {
+              console.debug('[InkWhisper:fullAudio] text_recap:timeout', {
+                bookId,
+                timeoutOrigin: 'client_abort_save_location',
+                timeoutMs: FULL_RECAP_TIMEOUT_MS,
+              })
               setFullRecapState({
                 status: 'error',
                 message: 'Full-book recap request timed out while confirming your reading position. Please retry.',
@@ -1762,6 +1772,8 @@ export function ReaderPage() {
         if (timedOut) {
           console.debug('[InkWhisper:fullAudio] text_recap:timeout', {
             bookId,
+            timeoutOrigin: 'client_abort_full_recap',
+            timeoutMs: FULL_RECAP_TIMEOUT_MS,
             elapsedMs: elapsedMsSince(recapStartedAt),
           })
           setFullRecapState({
@@ -1778,6 +1790,10 @@ export function ReaderPage() {
         }
         console.debug('[InkWhisper:fullAudio] text_recap:error', {
           bookId,
+          timeoutOrigin:
+            error instanceof ApiError && error.status === 504
+              ? 'backend_or_gateway_504'
+              : null,
           elapsedMs: elapsedMsSince(recapStartedAt),
           status: error instanceof ApiError ? error.status : null,
           error: error instanceof Error ? error.name : 'unknown',

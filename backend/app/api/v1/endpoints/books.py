@@ -575,8 +575,10 @@ def create_full_book_recap(
 ) -> FullBookRecapResponse:
     """Generate a structured full-book recap once a book is marked completed."""
     request_started_at = time.perf_counter()
+    req_id = uuid.uuid4().hex[:8]
     logger.info(
-        "Full-book recap request start (book_id=%s, model=%s, storage_backend=%s)",
+        "Full-book recap request start (req_id=%s, book_id=%s, model=%s, storage_backend=%s)",
+        req_id,
         book_id,
         settings.sarvam_model,
         settings.storage_backend,
@@ -630,32 +632,43 @@ def create_full_book_recap(
     mem_cached = _get_memory_full_book_cache(cache_hash)
     if mem_cached is not None:
         logger.info(
-            "Full-book recap request complete (book_id=%s, cache_layer=memory, cache_hit=True, total_ms=%d)",
+            "Full-book recap request complete (req_id=%s, book_id=%s, cache_layer=memory, cache_hit=True, total_ms=%d)",
+            req_id,
             book_id,
             int(round((time.perf_counter() - request_started_at) * 1000)),
         )
         return mem_cached.model_copy(update={"cached": True})
 
     # Persistent cache check (survives restarts and Vercel cold starts).
+    cache_read_started_at = time.perf_counter()
     persisted = _read_cached_full_book_recap(storage, recap_object_key)
+    cache_read_ms = int(round((time.perf_counter() - cache_read_started_at) * 1000))
     if persisted is not None:
         _store_memory_full_book_cache(cache_hash, persisted)
         logger.info(
-            "Full-book recap request complete (book_id=%s, cache_layer=storage, cache_hit=True, object_key=%s, total_ms=%d)",
+            "Full-book recap request complete (req_id=%s, book_id=%s, cache_layer=storage, cache_hit=True, "
+            "object_key=%s, cache_read_ms=%d, total_ms=%d)",
+            req_id,
             book_id,
             recap_object_key,
+            cache_read_ms,
             int(round((time.perf_counter() - request_started_at) * 1000)),
         )
         return persisted.model_copy(update={"cached": True})
 
     # Deduplicate concurrent generation requests in the same process.
+    lock_wait_started_at = time.perf_counter()
     inflight_lock = _get_inflight_lock(f"recap-text:{cache_hash}")
     with inflight_lock:
+        lock_wait_ms = int(round((time.perf_counter() - lock_wait_started_at) * 1000))
         mem_cached = _get_memory_full_book_cache(cache_hash)
         if mem_cached is not None:
             logger.info(
-                "Full-book recap request complete after wait (book_id=%s, cache_layer=memory, cache_hit=True, total_ms=%d)",
+                "Full-book recap request complete after wait (req_id=%s, book_id=%s, cache_layer=memory, "
+                "cache_hit=True, lock_wait_ms=%d, total_ms=%d)",
+                req_id,
                 book_id,
+                lock_wait_ms,
                 int(round((time.perf_counter() - request_started_at) * 1000)),
             )
             return mem_cached.model_copy(update={"cached": True})
@@ -664,9 +677,12 @@ def create_full_book_recap(
         if persisted is not None:
             _store_memory_full_book_cache(cache_hash, persisted)
             logger.info(
-                "Full-book recap request complete after wait (book_id=%s, cache_layer=storage, cache_hit=True, object_key=%s, total_ms=%d)",
+                "Full-book recap request complete after wait (req_id=%s, book_id=%s, cache_layer=storage, "
+                "cache_hit=True, object_key=%s, lock_wait_ms=%d, total_ms=%d)",
+                req_id,
                 book_id,
                 recap_object_key,
+                lock_wait_ms,
                 int(round((time.perf_counter() - request_started_at) * 1000)),
             )
             return persisted.model_copy(update={"cached": True})
@@ -761,13 +777,17 @@ def create_full_book_recap(
         )
 
         # Persist only completed, valid full-book recaps.
+        cache_write_started_at = time.perf_counter()
         persisted_ok = _write_cached_full_book_recap(storage, recap_object_key, response)
+        cache_write_ms = int(round((time.perf_counter() - cache_write_started_at) * 1000))
         _store_memory_full_book_cache(cache_hash, response)
 
         logger.info(
-            "Full-book recap request complete (book_id=%s, cache_hit=False, persisted=%s, "
+            "Full-book recap request complete (req_id=%s, book_id=%s, cache_hit=False, persisted=%s, "
             "object_key=%s, epub_bytes=%d, chapters=%d, chars=%d, chunk_count=%d, "
-            "storage_read_ms=%d, extract_ms=%d, llm_ms=%d, total_ms=%d)",
+            "cache_read_ms=%d, lock_wait_ms=%d, storage_read_ms=%d, extract_ms=%d, "
+            "llm_ms=%d, cache_write_ms=%d, total_ms=%d)",
+            req_id,
             book_id,
             persisted_ok,
             recap_object_key,
@@ -775,9 +795,12 @@ def create_full_book_recap(
             extracted.chapters_included,
             extracted.characters_extracted,
             result.chunk_count,
+            cache_read_ms,
+            lock_wait_ms,
             storage_read_ms,
             extract_ms,
             llm_ms,
+            cache_write_ms,
             int(round((time.perf_counter() - request_started_at) * 1000)),
         )
         return response
