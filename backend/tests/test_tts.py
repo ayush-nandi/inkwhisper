@@ -1,11 +1,13 @@
 import base64
 import io
 import json
+import time
 import uuid
 import wave
 from pathlib import Path
 
 import httpx
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -26,6 +28,26 @@ from app.services.sarvam_tts import (
     split_text_for_tts,
 )
 from tests.test_recap import build_multi_chapter_epub
+
+TEST_SUPABASE_URL = "https://auth-test.supabase.co"
+TEST_HS_SECRET = "dummy-hs256-jwt-secret-never-log-this-value-123456"
+TEST_ISSUER = f"{TEST_SUPABASE_URL}/auth/v1"
+
+
+def _make_auth_headers() -> dict:
+    token = jwt.encode(
+        {
+            "sub": "11111111-1111-1111-1111-111111111111",
+            "email": "reader@example.com",
+            "role": "authenticated",
+            "aud": "authenticated",
+            "iss": TEST_ISSUER,
+            "exp": int(time.time()) + 3600,
+        },
+        TEST_HS_SECRET,
+        algorithm="HS256",
+    )
+    return {"Authorization": f"Bearer {token}"}
 
 
 def make_wav_bytes(
@@ -76,6 +98,8 @@ def tts_env(tmp_path: Path):
         _env_file=None,
         storage_dir=str(tmp_path),
         sarvam_api_key="dummy-tts-key",
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
     llm_calls: list[str] = []
     tts_calls: list[str] = []
@@ -121,6 +145,7 @@ def _create_book_with_progress(client: TestClient, cfi: str = "epubcfi(/6/8!/4/2
     upload = client.post(
         "/api/v1/books",
         files={"file": ("amber.epub", epub_bytes, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
     assert upload.status_code == 201
     book_id = upload.json()["id"]
@@ -128,6 +153,7 @@ def _create_book_with_progress(client: TestClient, cfi: str = "epubcfi(/6/8!/4/2
     prog = client.put(
         f"/api/v1/books/{book_id}/progress",
         json={"cfi": cfi, "chapter_href": "ch2.xhtml", "progress_percent": 35.0},
+        headers=_make_auth_headers(),
     )
     assert prog.status_code == 200
     return book_id
@@ -142,6 +168,7 @@ def test_recap_audio_endpoint_returns_wav_without_calling_llm(tts_env) -> None:
     resp = client.post(
         f"/api/v1/books/{book_id}/recap/audio",
         json={"text": recap_text, "cfi": cfi},
+        headers=_make_auth_headers(),
     )
 
     assert resp.status_code == 200
@@ -164,11 +191,13 @@ def test_recap_audio_validates_book_progress_stale_cfi_and_blank_text(tts_env) -
     upload = client.post(
         "/api/v1/books",
         files={"file": ("no-prog.epub", build_multi_chapter_epub(), "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
     no_prog_book_id = upload.json()["id"]
     no_prog = client.post(
         f"/api/v1/books/{no_prog_book_id}/recap/audio",
         json={"text": "Some recap.", "cfi": "epubcfi(/6/8!/4/2/1:5)"},
+        headers=_make_auth_headers(),
     )
     assert no_prog.status_code == 409
 
@@ -176,6 +205,7 @@ def test_recap_audio_validates_book_progress_stale_cfi_and_blank_text(tts_env) -
     stale_cfi = client.post(
         f"/api/v1/books/{book_id}/recap/audio",
         json={"text": "Old recap.", "cfi": "epubcfi(/6/6!/4/2/1:5)"},
+        headers=_make_auth_headers(),
     )
     assert stale_cfi.status_code == 409
     assert "changed" in stale_cfi.json()["detail"].lower()
@@ -183,6 +213,7 @@ def test_recap_audio_validates_book_progress_stale_cfi_and_blank_text(tts_env) -
     blank_text = client.post(
         f"/api/v1/books/{book_id}/recap/audio",
         json={"text": "   \n\t  ", "cfi": "epubcfi(/6/8!/4/2/1:20)"},
+        headers=_make_auth_headers(),
     )
     assert blank_text.status_code == 422
 

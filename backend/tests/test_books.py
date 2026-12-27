@@ -1,8 +1,10 @@
 import io
+import time
 import uuid
 import zipfile
 from pathlib import Path
 
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -22,6 +24,26 @@ SAMPLE_PNG = (
     b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
     b"\x00\x00\x00\x00IEND\xaeB`\x82"
 )
+
+TEST_SUPABASE_URL = "https://auth-test.supabase.co"
+TEST_HS_SECRET = "dummy-hs256-jwt-secret-never-log-this-value-123456"
+TEST_ISSUER = f"{TEST_SUPABASE_URL}/auth/v1"
+
+
+def _make_auth_headers() -> dict:
+    token = jwt.encode(
+        {
+            "sub": "11111111-1111-1111-1111-111111111111",
+            "email": "reader@example.com",
+            "role": "authenticated",
+            "aud": "authenticated",
+            "iss": TEST_ISSUER,
+            "exp": int(time.time()) + 3600,
+        },
+        TEST_HS_SECRET,
+        algorithm="HS256",
+    )
+    return {"Authorization": f"Bearer {token}"}
 
 
 def build_test_epub(
@@ -104,8 +126,12 @@ def books_env(tmp_path: Path):
         expire_on_commit=False,
     )
     test_settings = Settings(
+        _env_file=None,
+        storage_backend="local",
         storage_dir=str(tmp_path),
         max_epub_size_bytes=1024 * 1024,
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
 
     def override_get_db():
@@ -151,6 +177,7 @@ def test_upload_valid_epub_with_epub3_cover_and_retrieve(books_env) -> None:
     upload_resp = client.post(
         "/api/v1/books",
         files={"file": ("left-hand.epub", epub_bytes, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
 
     assert upload_resp.status_code == 201
@@ -174,18 +201,18 @@ def test_upload_valid_epub_with_epub3_cover_and_retrieve(books_env) -> None:
         assert (tmp_path / stored_book.cover_path).is_file()
 
     # Cover endpoint serves the extracted image
-    cover_resp = client.get(payload["cover_url"])
+    cover_resp = client.get(payload["cover_url"], headers=_make_auth_headers())
     assert cover_resp.status_code == 200
     assert cover_resp.headers["content-type"] == "image/png"
     assert cover_resp.content == SAMPLE_PNG
 
     # Retrieve single book endpoint
-    get_resp = client.get(f"/api/v1/books/{payload['id']}")
+    get_resp = client.get(f"/api/v1/books/{payload['id']}", headers=_make_auth_headers())
     assert get_resp.status_code == 200
     assert get_resp.json() == payload
 
     # List endpoint includes the uploaded book
-    list_resp = client.get("/api/v1/books")
+    list_resp = client.get("/api/v1/books", headers=_make_auth_headers())
     assert list_resp.status_code == 200
     assert len(list_resp.json()) == 1
     assert list_resp.json()[0] == payload
@@ -203,6 +230,7 @@ def test_upload_valid_epub_with_epub2_cover_and_multiple_authors(books_env) -> N
     response = client.post(
         "/api/v1/books",
         files={"file": ("good-omens.epub", epub_bytes, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
 
     assert response.status_code == 201
@@ -219,6 +247,7 @@ def test_upload_epub_with_missing_metadata_falls_back_gracefully(books_env) -> N
     response = client.post(
         "/api/v1/books",
         files={"file": ("mystery-novel.epub", epub_bytes, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
 
     assert response.status_code == 201
@@ -246,8 +275,8 @@ def test_upload_rejects_non_epub_extension(books_env) -> None:
     response = client.post(
         "/api/v1/books",
         files={"file": ("notes.txt", b"hello world", "text/plain")},
+        headers=_make_auth_headers(),
     )
-
     assert response.status_code == 400
     assert "epub" in response.json()["detail"].lower()
 
@@ -258,8 +287,8 @@ def test_upload_rejects_empty_file(books_env) -> None:
     response = client.post(
         "/api/v1/books",
         files={"file": ("empty.epub", b"", "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
-
     assert response.status_code == 400
     assert "empty" in response.json()["detail"].lower()
 
@@ -270,8 +299,8 @@ def test_upload_rejects_corrupt_zip(books_env) -> None:
     response = client.post(
         "/api/v1/books",
         files={"file": ("broken.epub", b"not a zip file", "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
-
     assert response.status_code == 400
     assert "valid epub" in response.json()["detail"].lower()
 
@@ -283,6 +312,7 @@ def test_upload_rejects_wrong_mimetype_or_missing_container(books_env) -> None:
     resp_mime = client.post(
         "/api/v1/books",
         files={"file": ("wrong-mime.epub", wrong_mime, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
     assert resp_mime.status_code == 400
 
@@ -290,6 +320,7 @@ def test_upload_rejects_wrong_mimetype_or_missing_container(books_env) -> None:
     resp_container = client.post(
         "/api/v1/books",
         files={"file": ("no-container.epub", missing_container, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
     assert resp_container.status_code == 400
 
@@ -301,6 +332,7 @@ def test_upload_rejects_path_traversal_rootfile(books_env) -> None:
     response = client.post(
         "/api/v1/books",
         files={"file": ("traversal.epub", traversal_epub, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
 
     assert response.status_code == 400
@@ -317,6 +349,8 @@ def test_upload_rejects_oversize_file(tmp_path: Path) -> None:
     tiny_settings = Settings(
         storage_dir=str(tmp_path),
         max_epub_size_bytes=64,
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
 
     def override_get_db():
@@ -335,6 +369,7 @@ def test_upload_rejects_oversize_file(tmp_path: Path) -> None:
         response = client.post(
             "/api/v1/books",
             files={"file": ("big.epub", epub_bytes, "application/epub+zip")},
+            headers=_make_auth_headers(),
         )
     finally:
         app.dependency_overrides.clear()

@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     supabase_storage_bucket: str = "inkwhisper-books"
     supabase_storage_timeout_seconds: float = 30.0
     supabase_signed_url_expires_seconds: int = 900
+    auth_required: bool = False
+    supabase_jwt_secret: str | None = None
+    supabase_jwt_audience: str = "authenticated"
     max_epub_size_bytes: int = 50 * 1024 * 1024
     sarvam_api_key: str | None = None
     sarvam_model: str = "sarvam-105b"

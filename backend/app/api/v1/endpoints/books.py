@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.auth import AuthenticatedUser, get_current_user, require_auth_when_enabled
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.models.book import Book
@@ -64,7 +65,44 @@ _CACHE_HASH_RE = re.compile(r"^[0-9a-f]{32}$")
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/books", tags=["books"])
+router = APIRouter(
+    prefix="/books",
+    tags=["books"],
+    dependencies=[Depends(require_auth_when_enabled)],
+)
+
+
+def _build_book_response(
+    book: Book,
+    settings: Settings,
+    storage: StorageBackend,
+) -> BookResponse:
+    """Build BookResponse using short-lived signed cover URLs in Supabase mode."""
+    if settings.storage_backend == "supabase" and book.cover_path:
+        try:
+            signed_url = storage.create_signed_url(
+                book.cover_path,
+                settings.supabase_signed_url_expires_seconds,
+            )
+            return BookResponse.from_book(
+                book,
+                settings.api_v1_prefix,
+                cover_url_override=signed_url,
+                use_override=True,
+            )
+        except StorageError as exc:
+            logger.warning(
+                "Failed to sign cover URL for book (book_id=%s, status=%d)",
+                book.id,
+                exc.status_code,
+            )
+            return BookResponse.from_book(
+                book,
+                settings.api_v1_prefix,
+                cover_url_override=None,
+                use_override=True,
+            )
+    return BookResponse.from_book(book, settings.api_v1_prefix)
 
 UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 FULL_BOOK_CACHE_MAX_ENTRIES = 32
@@ -196,6 +234,26 @@ async def _read_upload_with_limit(upload: UploadFile, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
+def _get_book_or_404(
+    db: Session,
+    book_id: UUID,
+    current_user: AuthenticatedUser | None,
+) -> Book:
+    """Return a book only if it exists and belongs to the current user; otherwise 404."""
+    book = db.get(Book, book_id)
+    if book is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book not found.",
+        )
+    if current_user is None or book.owner_id != current_user.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Book not found.",
+        )
+    return book
+
+
 @router.post(
     "",
     response_model=BookResponse,
@@ -203,6 +261,7 @@ async def _read_upload_with_limit(upload: UploadFile, max_bytes: int) -> bytes:
 )
 async def upload_book(
     file: UploadFile = File(...),
+    current_user: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     storage: StorageBackend = Depends(get_storage_backend),
@@ -229,6 +288,7 @@ async def upload_book(
 
     book = Book(
         id=book_id,
+        owner_id=current_user.user_id,
         title=metadata.title,
         author=metadata.author,
         original_filename=original_filename,
@@ -258,45 +318,49 @@ async def upload_book(
             book.id,
         )
 
-    return BookResponse.from_book(book, settings.api_v1_prefix)
+    return _build_book_response(book, settings, storage)
 
 
 @router.get("", response_model=list[BookResponse])
 def list_books(
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
 ) -> list[BookResponse]:
-    """List books ordered from newest to oldest."""
+    """List books ordered from newest to oldest, scoped to the current user's library."""
     statement = select(Book).order_by(Book.created_at.desc())
+    if current_user is not None:
+        statement = statement.where(Book.owner_id == current_user.user_id)
+    else:
+        return []
     books = db.scalars(statement).all()
-    return [BookResponse.from_book(book, settings.api_v1_prefix) for book in books]
+    return [_build_book_response(book, settings, storage) for book in books]
 
 
 @router.get("/{book_id}", response_model=BookResponse)
 def get_book(
     book_id: UUID,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
 ) -> BookResponse:
-    """Retrieve metadata for a single book."""
-    book = db.get(Book, book_id)
-    if book is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
-    return BookResponse.from_book(book, settings.api_v1_prefix)
+    """Retrieve metadata for a single book owned by the current user."""
+    book = _get_book_or_404(db, book_id, current_user)
+    return _build_book_response(book, settings, storage)
 
 
 @router.get("/{book_id}/cover")
 def get_book_cover(
     book_id: UUID,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage_backend),
 ) -> Response:
     """Stream the stored cover image from the configured private storage backend."""
-    book = db.get(Book, book_id)
-    if book is None or not book.cover_path:
+    book = _get_book_or_404(db, book_id, current_user)
+    if not book.cover_path:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Cover not found.",
@@ -323,16 +387,12 @@ def get_book_cover(
 @router.get("/{book_id}/file")
 def get_book_file(
     book_id: UUID,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage_backend),
 ) -> Response:
     """Stream the stored EPUB inline from the configured private storage backend."""
-    book = db.get(Book, book_id)
-    if book is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    book = _get_book_or_404(db, book_id, current_user)
 
     try:
         epub_bytes = storage.read_object(book.stored_file_path)
@@ -357,15 +417,11 @@ def get_book_file(
 @router.get("/{book_id}/progress", response_model=ReadingProgressResponse)
 def get_reading_progress(
     book_id: UUID,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
 ) -> ReadingProgressResponse:
     """Return saved reading progress for a book, or an empty state if none exists."""
-    book = db.get(Book, book_id)
-    if book is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    book = _get_book_or_404(db, book_id, current_user)
 
     statement = select(ReadingProgress).where(ReadingProgress.book_id == book_id)
     progress = db.scalar(statement)
@@ -379,15 +435,11 @@ def get_reading_progress(
 def upsert_reading_progress(
     book_id: UUID,
     payload: ReadingProgressUpdate,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
 ) -> ReadingProgressResponse:
     """Create or update reading progress for a book."""
-    book = db.get(Book, book_id)
-    if book is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    book = _get_book_or_404(db, book_id, current_user)
 
     statement = select(ReadingProgress).where(ReadingProgress.book_id == book_id)
     progress = db.scalar(statement)
@@ -423,18 +475,14 @@ def upsert_reading_progress(
 @router.post("/{book_id}/recap", response_model=RecapResponse)
 def create_book_recap(
     book_id: UUID,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     storage: StorageBackend = Depends(get_storage_backend),
     sarvam_client: SarvamClient = Depends(get_sarvam_client),
 ) -> RecapResponse:
     """Generate a spoiler-free recap strictly up to the book's saved CFI."""
-    book = db.get(Book, book_id)
-    if book is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    book = _get_book_or_404(db, book_id, current_user)
 
     statement = select(ReadingProgress).where(ReadingProgress.book_id == book_id)
     progress = db.scalar(statement)
@@ -494,16 +542,12 @@ def create_book_recap(
 def create_recap_audio(
     book_id: UUID,
     payload: RecapAudioRequest,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     tts_client: SarvamTtsClient = Depends(get_sarvam_tts_client),
 ) -> Response:
     """Convert an existing recap into WAV audio via Sarvam TTS without calling the LLM."""
-    book = db.get(Book, book_id)
-    if book is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    book = _get_book_or_404(db, book_id, current_user)
 
     statement = select(ReadingProgress).where(ReadingProgress.book_id == book_id)
     progress = db.scalar(statement)
@@ -537,17 +581,13 @@ def create_recap_audio(
 @router.get("/{book_id}/recap/full", response_model=FullBookRecapResponse)
 def get_cached_full_book_recap(
     book_id: UUID,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     storage: StorageBackend = Depends(get_storage_backend),
 ) -> FullBookRecapResponse:
     """Return an existing cached full-book recap without invoking Sarvam AI."""
-    book = db.get(Book, book_id)
-    if book is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    book = _get_book_or_404(db, book_id, current_user)
 
     cache_hash, recap_object_key = _full_book_cache_identity(book, settings)
     mem_cached = _get_memory_full_book_cache(cache_hash)
@@ -568,6 +608,7 @@ def get_cached_full_book_recap(
 @router.post("/{book_id}/recap/full", response_model=FullBookRecapResponse)
 def create_full_book_recap(
     book_id: UUID,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     storage: StorageBackend = Depends(get_storage_backend),
@@ -584,17 +625,7 @@ def create_full_book_recap(
         settings.storage_backend,
     )
 
-    book = db.get(Book, book_id)
-    if book is None:
-        logger.info(
-            "Full-book recap request aborted: book not found (book_id=%s, total_ms=%d)",
-            book_id,
-            int(round((time.perf_counter() - request_started_at) * 1000)),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    book = _get_book_or_404(db, book_id, current_user)
 
     statement = select(ReadingProgress).where(ReadingProgress.book_id == book_id)
     progress = db.scalar(statement)
@@ -810,6 +841,7 @@ def create_full_book_recap(
 def create_full_book_recap_audio(
     book_id: UUID,
     payload: RecapAudioRequest,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     storage: StorageBackend = Depends(get_storage_backend),
@@ -835,17 +867,7 @@ def create_full_book_recap_audio(
         len(payload.text),
     )
 
-    book = db.get(Book, book_id)
-    if book is None:
-        logger.info(
-            "Full-book recap audio aborted: book not found (book_id=%s, total_ms=%d)",
-            book_id,
-            int(round((time.perf_counter() - request_started_at) * 1000)),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    book = _get_book_or_404(db, book_id, current_user)
 
     statement = select(ReadingProgress).where(ReadingProgress.book_id == book_id)
     progress = db.scalar(statement)
@@ -1074,6 +1096,7 @@ def create_full_book_recap_audio(
 def get_cached_full_book_recap_audio(
     book_id: UUID,
     cache_hash: str,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage_backend),
 ) -> Response:
@@ -1084,12 +1107,7 @@ def get_cached_full_book_recap_audio(
             detail="Audio recap not found.",
         )
 
-    book = db.get(Book, book_id)
-    if book is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    book = _get_book_or_404(db, book_id, current_user)
 
     object_key = build_full_recap_audio_object_key(book_id, cache_hash)
     try:

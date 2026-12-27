@@ -1,8 +1,10 @@
 import json
+import time
 import uuid
 from pathlib import Path
 
 import httpx
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
@@ -34,6 +36,24 @@ from tests.test_tts import make_wav_bytes
 TEST_SUPABASE_URL = "https://example-project.supabase.co"
 TEST_SECRET_KEY = "sb_secret_dummy_test_key_never_log"
 TEST_BUCKET = "inkwhisper-books"
+TEST_HS_SECRET = "dummy-hs256-jwt-secret-never-log-this-value-123456"
+TEST_ISSUER = f"{TEST_SUPABASE_URL}/auth/v1"
+
+
+def _make_auth_headers() -> dict:
+    token = jwt.encode(
+        {
+            "sub": "11111111-1111-1111-1111-111111111111",
+            "email": "reader@example.com",
+            "role": "authenticated",
+            "aud": "authenticated",
+            "iss": TEST_ISSUER,
+            "exp": int(time.time()) + 3600,
+        },
+        TEST_HS_SECRET,
+        algorithm="HS256",
+    )
+    return {"Authorization": f"Bearer {token}"}
 
 
 class InMemorySupabaseTransport:
@@ -54,8 +74,21 @@ class InMemorySupabaseTransport:
 
         path = request.url.path
         upload_prefix = f"/storage/v1/object/{TEST_BUCKET}/"
+        sign_prefix = f"/storage/v1/object/sign/{TEST_BUCKET}/"
         auth_prefix = f"/storage/v1/object/authenticated/{TEST_BUCKET}/"
         bucket_url = f"/storage/v1/object/{TEST_BUCKET}"
+
+        if request.method == "POST" and path.startswith(sign_prefix):
+            key = path[len(sign_prefix) :]
+            if key not in self.objects:
+                return httpx.Response(
+                    400,
+                    json={"statusCode": "404", "error": "not_found", "message": "Object not found"},
+                )
+            return httpx.Response(
+                200,
+                json={"signedURL": f"/object/sign/{TEST_BUCKET}/{key}?token=signed-cover-tok"},
+            )
 
         if request.method == "POST" and path.startswith(upload_prefix):
             key = path[len(upload_prefix) :]
@@ -124,6 +157,7 @@ def supabase_env(monkeypatch: pytest.MonkeyPatch):
         supabase_secret_key=TEST_SECRET_KEY,
         supabase_storage_bucket=TEST_BUCKET,
         sarvam_api_key="dummy-sarvam-key",
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
     captured_recap_texts: list[str] = []
     captured_full_texts: list[str] = []
@@ -192,11 +226,15 @@ def test_supabase_upload_with_cover_and_end_to_end_reader_recaps(supabase_env) -
     upload_resp = client.post(
         "/api/v1/books",
         files={"file": ("cloud.epub", cover_epub, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
     assert upload_resp.status_code == 201
     payload = upload_resp.json()
     book_id = payload["id"]
-    assert payload["cover_url"] == f"/api/v1/books/{book_id}/cover"
+    assert payload["cover_url"].startswith(
+        f"{TEST_SUPABASE_URL}/storage/v1/object/sign/{TEST_BUCKET}/books/{book_id}/cover.png"
+    )
+    assert "token=" in payload["cover_url"]
     assert "stored_file_path" not in payload
     assert "cover_path" not in payload
     assert TEST_SECRET_KEY not in str(payload)
@@ -209,7 +247,9 @@ def test_supabase_upload_with_cover_and_end_to_end_reader_recaps(supabase_env) -
     assert transport.objects[cover_key][1] == "image/png"
 
     # Secret key must be sent in apikey header, NOT Authorization Bearer.
-    post_reqs = [r for r in transport.requests if r.method == "POST"]
+    post_reqs = [
+        r for r in transport.requests if r.method == "POST" and "/sign/" not in r.url.path
+    ]
     assert len(post_reqs) == 2
     for req in post_reqs:
         assert req.headers["apikey"] == TEST_SECRET_KEY
@@ -224,12 +264,16 @@ def test_supabase_upload_with_cover_and_end_to_end_reader_recaps(supabase_env) -
         assert book.cover_path == cover_key
 
     # Cover and EPUB stream back cleanly from the private authenticated endpoint.
-    cover_resp = client.get(f"/api/v1/books/{book_id}/cover")
+    cover_resp = client.get(
+        f"/api/v1/books/{book_id}/cover", headers=_make_auth_headers()
+    )
     assert cover_resp.status_code == 200
     assert cover_resp.headers["content-type"] == "image/png"
     assert cover_resp.content == SAMPLE_PNG
 
-    file_resp = client.get(f"/api/v1/books/{book_id}/file")
+    file_resp = client.get(
+        f"/api/v1/books/{book_id}/file", headers=_make_auth_headers()
+    )
     assert file_resp.status_code == 200
     assert file_resp.headers["content-type"] == "application/epub+zip"
     assert file_resp.content == cover_epub
@@ -241,10 +285,13 @@ def test_supabase_upload_with_cover_and_end_to_end_reader_recaps(supabase_env) -
     prog = client.put(
         f"/api/v1/books/{book_id}/progress",
         json={"cfi": cfi, "chapter_href": "ch2.xhtml", "progress_percent": 50.0},
+        headers=_make_auth_headers(),
     )
     assert prog.status_code == 200
 
-    recap_resp = client.post(f"/api/v1/books/{book_id}/recap")
+    recap_resp = client.post(
+        f"/api/v1/books/{book_id}/recap", headers=_make_auth_headers()
+    )
     assert recap_resp.status_code == 200
     assert "AMBER_LANTERN_BEFORE" in recap_texts[0]
     assert "CRIMSON_VAULT_SPOILER" not in recap_texts[0]
@@ -252,6 +299,7 @@ def test_supabase_upload_with_cover_and_end_to_end_reader_recaps(supabase_env) -
     audio_resp = client.post(
         f"/api/v1/books/{book_id}/recap/audio",
         json={"text": recap_resp.json()["recap"], "cfi": cfi},
+        headers=_make_auth_headers(),
     )
     assert audio_resp.status_code == 200
     assert audio_resp.content == sample_wav
@@ -260,8 +308,11 @@ def test_supabase_upload_with_cover_and_end_to_end_reader_recaps(supabase_env) -
     client.put(
         f"/api/v1/books/{book_id}/progress",
         json={"cfi": "epubcfi(/6/10!/4/2/1:5)", "chapter_href": "ch3.xhtml", "progress_percent": 100.0},
+        headers=_make_auth_headers(),
     )
-    full_resp = client.post(f"/api/v1/books/{book_id}/recap/full")
+    full_resp = client.post(
+        f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers()
+    )
     assert full_resp.status_code == 200
     assert "LATER_CH3_SPOILER_OMEGA" in full_texts[0]
 
@@ -273,6 +324,7 @@ def test_supabase_upload_without_cover(supabase_env) -> None:
     resp = client.post(
         "/api/v1/books",
         files={"file": ("nocover.epub", epub_bytes, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
     assert resp.status_code == 201
     book_id = resp.json()["id"]
@@ -301,6 +353,7 @@ def test_supabase_cover_upload_failure_cleans_up_epub(
         resp = client.post(
             "/api/v1/books",
             files={"file": ("fail-cover.epub", cover_epub, "application/epub+zip")},
+            headers=_make_auth_headers(),
         )
 
     assert resp.status_code == 502
@@ -339,6 +392,7 @@ def test_supabase_db_failure_after_upload_cleans_up_all_objects(supabase_env) ->
     resp = client.post(
         "/api/v1/books",
         files={"file": ("db-fail.epub", cover_epub, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
 
     assert resp.status_code == 500

@@ -1,10 +1,12 @@
 import io
+import time
 import uuid
 import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, delete, select
@@ -23,6 +25,26 @@ from app.services.sarvam import (
     get_sarvam_client,
 )
 from tests.test_recap import build_multi_chapter_epub
+
+TEST_SUPABASE_URL = "https://auth-test.supabase.co"
+TEST_HS_SECRET = "dummy-hs256-jwt-secret-never-log-this-value-123456"
+TEST_ISSUER = f"{TEST_SUPABASE_URL}/auth/v1"
+
+
+def _make_auth_headers() -> dict:
+    token = jwt.encode(
+        {
+            "sub": "11111111-1111-1111-1111-111111111111",
+            "email": "reader@example.com",
+            "role": "authenticated",
+            "aud": "authenticated",
+            "iss": TEST_ISSUER,
+            "exp": int(time.time()) + 3600,
+        },
+        TEST_HS_SECRET,
+        algorithm="HS256",
+    )
+    return {"Authorization": f"Bearer {token}"}
 
 
 def build_chat_test_epub() -> bytes:
@@ -134,6 +156,8 @@ def chat_env(tmp_path: Path):
         storage_backend="local",
         storage_dir=str(tmp_path),
         sarvam_api_key="dummy-chat-key",
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
         chat_chunk_target_chars=120,
         chat_chunk_max_chars=160,
         chat_max_passages=6,
@@ -198,6 +222,7 @@ def _upload_book(client: TestClient, filename: str, epub_bytes: bytes) -> str:
     resp = client.post(
         "/api/v1/books",
         files={"file": (filename, epub_bytes, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
     assert resp.status_code == 201
     return resp.json()["id"]
@@ -213,6 +238,7 @@ def test_chat_success_sources_persistence_and_history_clear(chat_env) -> None:
     prog = client.put(
         f"/api/v1/books/{book_id}/progress",
         json={"cfi": safe_cfi, "chapter_href": "ch2.xhtml", "progress_percent": 55.0},
+        headers=_make_auth_headers(),
     )
     assert prog.status_code == 200
 
@@ -220,6 +246,7 @@ def test_chat_success_sources_persistence_and_history_clear(chat_env) -> None:
     reply1 = client.post(
         f"/api/v1/books/{book_id}/chat",
         json={"question": "Who gave Elena the brass compass?"},
+        headers=_make_auth_headers(),
     )
     assert reply1.status_code == 200
     body1 = reply1.json()
@@ -248,6 +275,7 @@ def test_chat_success_sources_persistence_and_history_clear(chat_env) -> None:
     reply2 = client.post(
         f"/api/v1/books/{book_id}/chat",
         json={"question": "Why did she meet Jonah?"},
+        headers=_make_auth_headers(),
     )
     assert reply2.status_code == 200
     assert reply2.json()["history_messages_used"] == 2
@@ -255,7 +283,9 @@ def test_chat_success_sources_persistence_and_history_clear(chat_env) -> None:
     assert captured[1]["history"][1][0] == "assistant"
 
     # Persisted history returns all 4 messages in exact order.
-    hist = client.get(f"/api/v1/books/{book_id}/chat/history")
+    hist = client.get(
+        f"/api/v1/books/{book_id}/chat/history", headers=_make_auth_headers()
+    )
     assert hist.status_code == 200
     hbody = hist.json()
     assert hbody["index_status"] == "ready"
@@ -268,11 +298,15 @@ def test_chat_success_sources_persistence_and_history_clear(chat_env) -> None:
     ]
 
     # Clear history.
-    cleared = client.delete(f"/api/v1/books/{book_id}/chat/history")
+    cleared = client.delete(
+        f"/api/v1/books/{book_id}/chat/history", headers=_make_auth_headers()
+    )
     assert cleared.status_code == 200
     assert cleared.json()["deleted_messages"] == 4
 
-    after_clear = client.get(f"/api/v1/books/{book_id}/chat/history")
+    after_clear = client.get(
+        f"/api/v1/books/{book_id}/chat/history", headers=_make_auth_headers()
+    )
     assert after_clear.status_code == 200
     assert after_clear.json()["messages"] == []
 
@@ -287,11 +321,13 @@ def test_partial_chunk_truncation_never_leaks_unread_tail(chat_env) -> None:
     client.put(
         f"/api/v1/books/{book_id}/progress",
         json={"cfi": mid_cfi, "chapter_href": "ch2.xhtml", "progress_percent": 60.0},
+        headers=_make_auth_headers(),
     )
 
     resp = client.post(
         f"/api/v1/books/{book_id}/chat",
         json={"question": "What did Jonah confess?"},
+        headers=_make_auth_headers(),
     )
     assert resp.status_code == 200
     combined = "\n".join(text for _, text in captured[0]["passages"])
@@ -311,11 +347,13 @@ def test_completed_book_allows_full_book_discussion_and_backward_move_filters_un
     client.put(
         f"/api/v1/books/{book_id}/progress",
         json={"cfi": ch3_cfi, "chapter_href": "ch3.xhtml", "progress_percent": 100.0},
+        headers=_make_auth_headers(),
     )
     fake_sarvam.reply_text = "In the ending, Elena raises the sunken bell and Tomas returns."
     full_reply = client.post(
         f"/api/v1/books/{book_id}/chat",
         json={"question": "What happens to the sunken bell at the ending?"},
+        headers=_make_auth_headers(),
     )
     assert full_reply.status_code == 200
     assert full_reply.json()["is_completed"] is True
@@ -326,10 +364,12 @@ def test_completed_book_allows_full_book_discussion_and_backward_move_filters_un
     client.put(
         f"/api/v1/books/{book_id}/progress",
         json={"cfi": ch1_cfi, "chapter_href": "ch1.xhtml", "progress_percent": 20.0},
+        headers=_make_auth_headers(),
     )
     back_reply = client.post(
         f"/api/v1/books/{book_id}/chat",
         json={"question": "Who is Elena?"},
+        headers=_make_auth_headers(),
     )
     assert back_reply.status_code == 200
     assert back_reply.json()["is_completed"] is False
@@ -349,15 +389,18 @@ def test_cross_book_isolation(chat_env) -> None:
     client.put(
         f"/api/v1/books/{book_a}/progress",
         json={"cfi": "epubcfi(/6/8!/4/2/1:10)", "chapter_href": "ch3.xhtml", "progress_percent": 100.0},
+        headers=_make_auth_headers(),
     )
     client.put(
         f"/api/v1/books/{book_b}/progress",
         json={"cfi": "epubcfi(/6/10!/4/2/1:10)", "chapter_href": "ch3.xhtml", "progress_percent": 100.0},
+        headers=_make_auth_headers(),
     )
 
     resp_b = client.post(
         f"/api/v1/books/{book_b}/chat",
         json={"question": "Tell me about ELENA_CH1_ORIGIN and AMBER_LANTERN_BEFORE."},
+        headers=_make_auth_headers(),
     )
     assert resp_b.status_code == 200
     combined_b = "\n".join(text for _, text in captured[0]["passages"])
@@ -381,15 +424,25 @@ def test_validation_errors_missing_book_progress_and_provider_failure(chat_env) 
     book_id = _upload_book(client, "harbor.epub", build_chat_test_epub())
 
     # Blank / oversized question.
-    assert client.post(f"/api/v1/books/{book_id}/chat", json={"question": "   "}).status_code == 422
+    assert client.post(
+        f"/api/v1/books/{book_id}/chat", json={"question": "   "},
+        headers=_make_auth_headers(),
+    ).status_code == 422
     assert (
-        client.post(f"/api/v1/books/{book_id}/chat", json={"question": "x" * 501}).status_code
+        client.post(
+            f"/api/v1/books/{book_id}/chat", json={"question": "x" * 501},
+            headers=_make_auth_headers(),
+        ).status_code
         == 422
     )
 
     # Missing reading progress.
     assert (
-        client.post(f"/api/v1/books/{book_id}/chat", json={"question": "Who is Elena?"}).status_code
+        client.post(
+            f"/api/v1/books/{book_id}/chat",
+            json={"question": "Who is Elena?"},
+            headers=_make_auth_headers(),
+        ).status_code
         == 409
     )
 
@@ -397,11 +450,18 @@ def test_validation_errors_missing_book_progress_and_provider_failure(chat_env) 
     client.put(
         f"/api/v1/books/{book_id}/progress",
         json={"cfi": "epubcfi(/6/4!/4/2/1:40)", "chapter_href": "ch1.xhtml", "progress_percent": 15.0},
+        headers=_make_auth_headers(),
     )
     fake_sarvam.fail_with = SarvamServiceError("Provider timeout", status_code=504)
-    err = client.post(f"/api/v1/books/{book_id}/chat", json={"question": "Who is Elena?"})
+    err = client.post(
+        f"/api/v1/books/{book_id}/chat",
+        json={"question": "Who is Elena?"},
+        headers=_make_auth_headers(),
+    )
     assert err.status_code == 504
-    assert client.get(f"/api/v1/books/{book_id}/chat/history").json()["messages"] == []
+    assert client.get(
+        f"/api/v1/books/{book_id}/chat/history", headers=_make_auth_headers(),
+    ).json()["messages"] == []
 
 
 def test_unindexed_existing_book_and_duplicate_indexing_prevention(chat_env) -> None:
@@ -417,10 +477,15 @@ def test_unindexed_existing_book_and_duplicate_indexing_prevention(chat_env) -> 
     client.put(
         f"/api/v1/books/{book_id}/progress",
         json={"cfi": "epubcfi(/6/4!/4/2/1:40)", "chapter_href": "ch1.xhtml", "progress_percent": 15.0},
+        headers=_make_auth_headers(),
     )
 
     # Chat lazily indexes the existing book.
-    resp = client.post(f"/api/v1/books/{book_id}/chat", json={"question": "What about Elena?"})
+    resp = client.post(
+        f"/api/v1/books/{book_id}/chat",
+        json={"question": "What about Elena?"},
+        headers=_make_auth_headers(),
+    )
     assert resp.status_code == 200
 
     with session_factory() as db:
@@ -430,7 +495,9 @@ def test_unindexed_existing_book_and_duplicate_indexing_prevention(chat_env) -> 
         assert first_count > 0
 
         # Calling index endpoint again does NOT duplicate chunks.
-        idx_resp = client.post(f"/api/v1/books/{book_id}/index")
+        idx_resp = client.post(
+            f"/api/v1/books/{book_id}/index", headers=_make_auth_headers()
+        )
         assert idx_resp.status_code == 200
         assert idx_resp.json()["status"] == "ready"
         assert idx_resp.json()["chunk_count"] == first_count

@@ -1,4 +1,24 @@
+import { supabase } from '../lib/supabase'
 import { getApiBaseUrl } from './health'
+
+async function authenticatedFetch(
+  input: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const headers = new Headers(init.headers)
+  if (supabase) {
+    try {
+      const { data } = await supabase.auth.getSession()
+      const accessToken = data.session?.access_token
+      if (accessToken && !headers.has('Authorization')) {
+        headers.set('Authorization', `Bearer ${accessToken}`)
+      }
+    } catch {
+      // Proceed without Authorization header; backend enforces auth when required.
+    }
+  }
+  return fetch(input, { ...init, headers })
+}
 
 export interface Book {
   id: string
@@ -113,7 +133,7 @@ export function getBookFileUrl(bookId: string): string {
 }
 
 export async function fetchBooks(signal?: AbortSignal): Promise<Book[]> {
-  const response = await fetch(`${getApiBaseUrl()}/api/v1/books`, {
+  const response = await authenticatedFetch(`${getApiBaseUrl()}/api/v1/books`, {
     method: 'GET',
     headers: {
       Accept: 'application/json',
@@ -141,7 +161,7 @@ export async function fetchBook(
   bookId: string,
   signal?: AbortSignal,
 ): Promise<Book> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}`,
     {
       method: 'GET',
@@ -169,7 +189,7 @@ export async function fetchBookFile(
   bookId: string,
   signal?: AbortSignal,
 ): Promise<ArrayBuffer> {
-  const response = await fetch(getBookFileUrl(bookId), {
+  const response = await authenticatedFetch(getBookFileUrl(bookId), {
     method: 'GET',
     signal,
   })
@@ -191,7 +211,7 @@ export async function uploadBook(file: File): Promise<Book> {
   const formData = new FormData()
   formData.append('file', file)
 
-  const response = await fetch(`${getApiBaseUrl()}/api/v1/books`, {
+  const response = await authenticatedFetch(`${getApiBaseUrl()}/api/v1/books`, {
     method: 'POST',
     body: formData,
   })
@@ -211,7 +231,7 @@ export async function fetchReadingProgress(
   bookId: string,
   signal?: AbortSignal,
 ): Promise<ReadingProgress> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/progress`,
     {
       method: 'GET',
@@ -239,7 +259,7 @@ export async function saveReadingProgress(
   keepalive = false,
   signal?: AbortSignal,
 ): Promise<ReadingProgress> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/progress`,
     {
       method: 'PUT',
@@ -268,7 +288,7 @@ export async function generateRecap(
   bookId: string,
   signal?: AbortSignal,
 ): Promise<RecapResponse> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/recap`,
     {
       method: 'POST',
@@ -295,7 +315,7 @@ export async function generateRecapAudio(
   payload: RecapAudioRequest,
   signal?: AbortSignal,
 ): Promise<Blob> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/recap/audio`,
     {
       method: 'POST',
@@ -333,7 +353,7 @@ export async function generateFullBookRecap(
   bookId: string,
   signal?: AbortSignal,
 ): Promise<FullBookRecapResponse> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/recap/full`,
     {
       method: 'POST',
@@ -360,7 +380,7 @@ export async function generateFullBookRecapAudio(
   payload: RecapAudioRequest,
   signal?: AbortSignal,
 ): Promise<FullBookRecapAudioResponse> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/recap/full/audio`,
     {
       method: 'POST',
@@ -450,7 +470,7 @@ export async function fetchChatHistory(
   bookId: string,
   signal?: AbortSignal,
 ): Promise<ChatHistoryResponse> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/chat/history`,
     {
       method: 'GET',
@@ -477,7 +497,7 @@ export async function sendChatMessage(
   question: string,
   signal?: AbortSignal,
 ): Promise<ChatResponse> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/chat`,
     {
       method: 'POST',
@@ -505,7 +525,7 @@ export async function clearChatHistory(
   bookId: string,
   signal?: AbortSignal,
 ): Promise<ChatClearResponse> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/chat/history`,
     {
       method: 'DELETE',

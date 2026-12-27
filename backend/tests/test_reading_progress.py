@@ -1,6 +1,8 @@
+import time
 import uuid
 from pathlib import Path
 
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
@@ -14,6 +16,26 @@ from app.main import app
 from app.models.book import Book
 from app.models.reading_progress import ReadingProgress
 from tests.test_books import build_test_epub
+
+TEST_SUPABASE_URL = "https://auth-test.supabase.co"
+TEST_HS_SECRET = "dummy-hs256-jwt-secret-never-log-this-value-123456"
+TEST_ISSUER = f"{TEST_SUPABASE_URL}/auth/v1"
+
+
+def _make_auth_headers() -> dict:
+    token = jwt.encode(
+        {
+            "sub": "11111111-1111-1111-1111-111111111111",
+            "email": "reader@example.com",
+            "role": "authenticated",
+            "aud": "authenticated",
+            "iss": TEST_ISSUER,
+            "exp": int(time.time()) + 3600,
+        },
+        TEST_HS_SECRET,
+        algorithm="HS256",
+    )
+    return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture
@@ -33,8 +55,12 @@ def reader_env(tmp_path: Path):
         expire_on_commit=False,
     )
     test_settings = Settings(
+        _env_file=None,
+        storage_backend="local",
         storage_dir=str(tmp_path),
         max_epub_size_bytes=1024 * 1024,
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
 
     def override_get_db():
@@ -64,6 +90,7 @@ def _upload_sample_book(client: TestClient) -> tuple[str, bytes]:
     resp = client.post(
         "/api/v1/books",
         files={"file": ("neuromancer.epub", epub_bytes, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
     assert resp.status_code == 201
     return resp.json()["id"], epub_bytes
@@ -73,7 +100,7 @@ def test_get_book_file_serves_stored_epub(reader_env) -> None:
     client, tmp_path, _ = reader_env
     book_id, epub_bytes = _upload_sample_book(client)
 
-    resp = client.get(f"/api/v1/books/{book_id}/file")
+    resp = client.get(f"/api/v1/books/{book_id}/file", headers=_make_auth_headers())
 
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "application/epub+zip"
@@ -94,7 +121,7 @@ def test_get_book_file_returns_404_for_missing_book_or_file(reader_env) -> None:
         assert book is not None
         (tmp_path / book.stored_file_path).unlink()
 
-    gone_resp = client.get(f"/api/v1/books/{book_id}/file")
+    gone_resp = client.get(f"/api/v1/books/{book_id}/file", headers=_make_auth_headers())
     assert gone_resp.status_code == 404
     assert gone_resp.json() == {"detail": "Book file not found."}
 
@@ -109,7 +136,7 @@ def test_get_book_file_blocks_path_traversal(reader_env) -> None:
         book.stored_file_path = "../../etc/passwd"
         db.commit()
 
-    resp = client.get(f"/api/v1/books/{book_id}/file")
+    resp = client.get(f"/api/v1/books/{book_id}/file", headers=_make_auth_headers())
     assert resp.status_code == 404
     assert resp.json() == {"detail": "Book file not found."}
 
@@ -118,7 +145,9 @@ def test_get_progress_returns_empty_state_when_none_saved(reader_env) -> None:
     client, _, _ = reader_env
     book_id, _ = _upload_sample_book(client)
 
-    resp = client.get(f"/api/v1/books/{book_id}/progress")
+    resp = client.get(
+        f"/api/v1/books/{book_id}/progress", headers=_make_auth_headers()
+    )
 
     assert resp.status_code == 200
     assert resp.json() == {
@@ -142,6 +171,7 @@ def test_put_progress_creates_and_updates_single_row(reader_env) -> None:
             "chapter_href": "chapter1.xhtml",
             "progress_percent": 12.5,
         },
+        headers=_make_auth_headers(),
     )
     assert create_resp.status_code == 200
     created = create_resp.json()
@@ -152,7 +182,9 @@ def test_put_progress_creates_and_updates_single_row(reader_env) -> None:
     assert created["progress_percent"] == 12.5
     assert created["updated_at"] is not None
 
-    get_resp = client.get(f"/api/v1/books/{book_id}/progress")
+    get_resp = client.get(
+        f"/api/v1/books/{book_id}/progress", headers=_make_auth_headers()
+    )
     assert get_resp.status_code == 200
     assert get_resp.json() == created
 
@@ -163,6 +195,7 @@ def test_put_progress_creates_and_updates_single_row(reader_env) -> None:
             "chapter_href": "chapter3.xhtml",
             "progress_percent": 68.75,
         },
+        headers=_make_auth_headers(),
     )
     assert update_resp.status_code == 200
     updated = update_resp.json()
@@ -193,6 +226,7 @@ def test_put_progress_accepts_boundary_percentages(reader_env, percent: float) -
             "chapter_href": None,
             "progress_percent": percent,
         },
+        headers=_make_auth_headers(),
     )
 
     assert resp.status_code == 200
@@ -212,7 +246,10 @@ def test_put_progress_rejects_invalid_values(reader_env, payload: dict) -> None:
     client, _, _ = reader_env
     book_id, _ = _upload_sample_book(client)
 
-    resp = client.put(f"/api/v1/books/{book_id}/progress", json=payload)
+    resp = client.put(
+        f"/api/v1/books/{book_id}/progress", json=payload,
+        headers=_make_auth_headers(),
+    )
 
     assert resp.status_code == 422
 
@@ -232,6 +269,7 @@ def test_progress_endpoints_return_404_for_missing_book(reader_env) -> None:
             "chapter_href": "ch1.xhtml",
             "progress_percent": 5.0,
         },
+        headers=_make_auth_headers(),
     )
     assert put_resp.status_code == 404
     assert put_resp.json() == {"detail": "Book not found."}

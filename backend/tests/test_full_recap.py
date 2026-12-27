@@ -1,11 +1,13 @@
 import io
 import json
+import time
 import uuid
 import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -27,6 +29,26 @@ from app.services.sarvam import (
 from app.services.sarvam_tts import TtsSynthesisResult, get_sarvam_tts_client
 from tests.test_recap import build_multi_chapter_epub
 from tests.test_tts import make_wav_bytes
+
+TEST_SUPABASE_URL = "https://auth-test.supabase.co"
+TEST_HS_SECRET = "dummy-hs256-jwt-secret-never-log-this-value-123456"
+TEST_ISSUER = f"{TEST_SUPABASE_URL}/auth/v1"
+
+
+def _make_auth_headers() -> dict:
+    token = jwt.encode(
+        {
+            "sub": "11111111-1111-1111-1111-111111111111",
+            "email": "reader@example.com",
+            "role": "authenticated",
+            "aud": "authenticated",
+            "iss": TEST_ISSUER,
+            "exp": int(time.time()) + 3600,
+        },
+        TEST_HS_SECRET,
+        algorithm="HS256",
+    )
+    return {"Authorization": f"Bearer {token}"}
 
 
 def build_empty_readable_epub() -> bytes:
@@ -81,6 +103,8 @@ def full_recap_env(tmp_path: Path):
         storage_dir=str(tmp_path),
         sarvam_api_key="dummy-key",
         book_completion_threshold_percent=98.0,
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
     captured_llm: list[dict] = []
     captured_tts: list[str] = []
@@ -148,6 +172,7 @@ def _upload_book(client: TestClient, epub_bytes: bytes | None = None) -> str:
     resp = client.post(
         "/api/v1/books",
         files={"file": ("amber.epub", payload, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
     assert resp.status_code == 201
     return resp.json()["id"]
@@ -158,6 +183,7 @@ def _save_progress(client: TestClient, book_id: str, percent: float) -> str:
     resp = client.put(
         f"/api/v1/books/{book_id}/progress",
         json={"cfi": cfi, "chapter_href": "ch3.xhtml", "progress_percent": percent},
+        headers=_make_auth_headers(),
     )
     assert resp.status_code == 200
     return cfi
@@ -184,7 +210,9 @@ def test_full_book_recap_rejects_incomplete_book(
     book_id = _upload_book(client)
     _save_progress(client, book_id, percent)
 
-    resp = client.post(f"/api/v1/books/{book_id}/recap/full")
+    resp = client.post(
+        f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers()
+    )
 
     assert resp.status_code == 409
     assert "complete the book" in resp.json()["detail"].lower()
@@ -198,7 +226,9 @@ def test_full_book_recap_missing_book_and_missing_progress(full_recap_env) -> No
     assert missing.status_code == 404
 
     book_id = _upload_book(client)
-    no_prog = client.post(f"/api/v1/books/{book_id}/recap/full")
+    no_prog = client.post(
+        f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers()
+    )
     assert no_prog.status_code == 409
     assert captured_llm == []
 
@@ -212,7 +242,9 @@ def test_full_book_recap_succeeds_caches_and_integrates_with_tts(
     book_id = _upload_book(client)
     cfi = _save_progress(client, book_id, percent)
 
-    first = client.post(f"/api/v1/books/{book_id}/recap/full")
+    first = client.post(
+        f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers()
+    )
     assert first.status_code == 200
     body = first.json()
     assert body["book_id"] == book_id
@@ -229,7 +261,9 @@ def test_full_book_recap_succeeds_caches_and_integrates_with_tts(
     assert len(captured_llm) == 1
 
     # Second call reuses the cache without calling Sarvam LLM again.
-    second = client.post(f"/api/v1/books/{book_id}/recap/full")
+    second = client.post(
+        f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers()
+    )
     assert second.status_code == 200
     assert second.json()["cached"] is True
     assert len(captured_llm) == 1
@@ -238,6 +272,7 @@ def test_full_book_recap_succeeds_caches_and_integrates_with_tts(
     audio_resp = client.post(
         f"/api/v1/books/{book_id}/recap/audio",
         json={"text": body["narration_text"], "cfi": cfi},
+        headers=_make_auth_headers(),
     )
     assert audio_resp.status_code == 200
     assert audio_resp.headers["content-type"] == "audio/wav"
@@ -251,7 +286,9 @@ def test_full_book_recap_handles_empty_epub_and_sarvam_failure(full_recap_env) -
 
     empty_book_id = _upload_book(client, build_empty_readable_epub())
     _save_progress(client, empty_book_id, 100.0)
-    empty_resp = client.post(f"/api/v1/books/{empty_book_id}/recap/full")
+    empty_resp = client.post(
+        f"/api/v1/books/{empty_book_id}/recap/full", headers=_make_auth_headers()
+    )
     assert empty_resp.status_code == 422
     assert "no readable story text" in empty_resp.json()["detail"].lower()
     assert captured_llm == []
@@ -264,7 +301,9 @@ def test_full_book_recap_handles_empty_epub_and_sarvam_failure(full_recap_env) -
             raise SarvamServiceError("Sarvam timed out.", status_code=504)
 
     app.dependency_overrides[get_sarvam_client] = lambda: FailingSarvamClient()
-    fail_resp = client.post(f"/api/v1/books/{book_id}/recap/full")
+    fail_resp = client.post(
+        f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers()
+    )
     assert fail_resp.status_code == 504
     assert "timed out" in fail_resp.json()["detail"].lower()
 
@@ -416,6 +455,8 @@ def test_full_book_recap_persistent_cache_survives_restart(tmp_path: Path) -> No
         storage_backend="local",
         storage_dir=str(tmp_path),
         sarvam_api_key="dummy-key",
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
     llm_calls = 0
 
@@ -457,6 +498,7 @@ def test_full_book_recap_persistent_cache_survives_restart(tmp_path: Path) -> No
                     "application/epub+zip",
                 )
             },
+            headers=_make_auth_headers(),
         )
         book_id = upload.json()["id"]
         client.put(
@@ -466,15 +508,20 @@ def test_full_book_recap_persistent_cache_survives_restart(tmp_path: Path) -> No
                 "chapter_href": "ch3.xhtml",
                 "progress_percent": 100.0,
             },
+            headers=_make_auth_headers(),
         )
 
         # Before generation, GET returns 404 without calling LLM.
-        before = client.get(f"/api/v1/books/{book_id}/recap/full")
+        before = client.get(
+            f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers()
+        )
         assert before.status_code == 404
         assert llm_calls == 0
 
         # First POST generates and persists JSON cache.
-        first = client.post(f"/api/v1/books/{book_id}/recap/full")
+        first = client.post(
+            f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers()
+        )
         assert first.status_code == 200
         assert first.json()["cached"] is False
         assert llm_calls == 1
@@ -483,7 +530,9 @@ def test_full_book_recap_persistent_cache_survives_restart(tmp_path: Path) -> No
         clear_full_book_recap_cache()
 
         # GET loads from persistent storage cache with zero LLM calls.
-        reopened = client.get(f"/api/v1/books/{book_id}/recap/full")
+        reopened = client.get(
+            f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers()
+        )
         assert reopened.status_code == 200
         assert reopened.json()["cached"] is True
         assert reopened.json()["overall_story"] == "Saved across restarts."
@@ -491,7 +540,9 @@ def test_full_book_recap_persistent_cache_survives_restart(tmp_path: Path) -> No
 
         # POST after cold start also hits persistent cache with zero LLM calls.
         clear_full_book_recap_cache()
-        second = client.post(f"/api/v1/books/{book_id}/recap/full")
+        second = client.post(
+            f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers()
+        )
         assert second.status_code == 200
         assert second.json()["cached"] is True
         assert second.json()["narration_text"] == "Saved across restarts narration."
@@ -596,6 +647,8 @@ def test_full_book_rate_limit_exhausted_returns_429_and_never_caches(
         sarvam_api_key="dummy-key",
         sarvam_max_retries=1,
         sarvam_retry_backoff_seconds=0.01,
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
 
     real_post = httpx.Client.post
@@ -629,6 +682,7 @@ def test_full_book_rate_limit_exhausted_returns_429_and_never_caches(
                     "application/epub+zip",
                 )
             },
+            headers=_make_auth_headers(),
         )
         book_id = upload.json()["id"]
         client.put(
@@ -638,16 +692,21 @@ def test_full_book_rate_limit_exhausted_returns_429_and_never_caches(
                 "chapter_href": "ch3.xhtml",
                 "progress_percent": 100.0,
             },
+            headers=_make_auth_headers(),
         )
 
         # Patch only Sarvam POST calls after TestClient setup requests finish.
         monkeypatch.setattr(httpx.Client, "post", always_429)
-        resp = client.post(f"/api/v1/books/{book_id}/recap/full")
+        resp = client.post(
+            f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers()
+        )
         assert resp.status_code == 429
         assert "rate limit" in resp.json()["detail"].lower()
 
         # Verify nothing was cached in memory or on disk.
-        assert client.get(f"/api/v1/books/{book_id}/recap/full").status_code == 404
+        assert client.get(
+            f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers(),
+        ).status_code == 404
     finally:
         clear_full_book_recap_cache()
         app.dependency_overrides.clear()
@@ -681,6 +740,8 @@ def test_full_book_recap_single_flight_deduplicates_concurrent_requests(
         storage_backend="local",
         storage_dir=str(tmp_path),
         sarvam_api_key="dummy-key",
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
     call_count = 0
     count_lock = threading.Lock()
@@ -725,6 +786,7 @@ def test_full_book_recap_single_flight_deduplicates_concurrent_requests(
                     "application/epub+zip",
                 )
             },
+            headers=_make_auth_headers(),
         )
         book_id = upload.json()["id"]
         client.put(
@@ -734,11 +796,20 @@ def test_full_book_recap_single_flight_deduplicates_concurrent_requests(
                 "chapter_href": "ch3.xhtml",
                 "progress_percent": 100.0,
             },
+            headers=_make_auth_headers(),
         )
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(client.post, f"/api/v1/books/{book_id}/recap/full")
-            f2 = pool.submit(client.post, f"/api/v1/books/{book_id}/recap/full")
+            f1 = pool.submit(
+                client.post,
+                f"/api/v1/books/{book_id}/recap/full",
+                headers=_make_auth_headers(),
+            )
+            f2 = pool.submit(
+                client.post,
+                f"/api/v1/books/{book_id}/recap/full",
+                headers=_make_auth_headers(),
+            )
             r1, r2 = f1.result(), f2.result()
 
         assert r1.status_code == 200

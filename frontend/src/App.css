@@ -162,6 +162,30 @@
   color: var(--text-h);
 }
 
+.alert-success {
+  border: 1px solid var(--status-ok-border);
+  background: var(--status-ok-bg);
+  color: var(--text-h);
+}
+
+.alert-inline-link {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.alert-inline-link:hover {
+  text-decoration: underline;
+}
+
+.state-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .alert-dismiss {
   border: none;
   background: none;
@@ -203,9 +227,23 @@
   max-width: 420px;
 }
 
-.library-meta {
-  margin-bottom: 16px;
-  font-size: 0.88rem;
+.library-heading-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.library-section-title {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 600;
+  color: var(--text-h);
+}
+
+.library-count {
+  font-size: 0.85rem;
   color: var(--text);
 }
 
@@ -303,6 +341,17 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.book-card-action {
+  margin-top: 2px;
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.book-card-link:hover .book-card-action {
+  text-decoration: underline;
 }
 
 @media (max-width: 600px) {

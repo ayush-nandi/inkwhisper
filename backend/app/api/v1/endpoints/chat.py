@@ -9,6 +9,8 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.v1.endpoints.books import _get_book_or_404
+from app.core.auth import AuthenticatedUser, require_auth_when_enabled
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.models.book import Book
@@ -40,7 +42,11 @@ from app.services.storage import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/books", tags=["chat"])
+router = APIRouter(
+    prefix="/books",
+    tags=["chat"],
+    dependencies=[Depends(require_auth_when_enabled)],
+)
 
 
 def _deserialize_sources(raw: str | None) -> list[ChatSourceReference]:
@@ -131,17 +137,13 @@ def _get_or_create_conversation(db: Session, book_id: UUID) -> ChatConversation:
 @router.post("/{book_id}/index", response_model=BookIndexResponse)
 def index_book_content(
     book_id: UUID,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     storage: StorageBackend = Depends(get_storage_backend),
 ) -> BookIndexResponse:
-    """Build or retry the persistent retrieval index for a book."""
-    book = db.get(Book, book_id)
-    if book is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    """Build or retry the persistent retrieval index for a book owned by the current user."""
+    book = _get_book_or_404(db, book_id, current_user)
 
     try:
         epub_bytes = storage.read_object(book.stored_file_path)
@@ -180,16 +182,12 @@ def index_book_content(
 @router.get("/{book_id}/chat/history", response_model=ChatHistoryResponse)
 def get_chat_history(
     book_id: UUID,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> ChatHistoryResponse:
-    """Return persisted conversation history and chat status for a book."""
-    book = db.get(Book, book_id)
-    if book is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    """Return persisted conversation history and chat status for a book owned by the current user."""
+    book = _get_book_or_404(db, book_id, current_user)
 
     progress = db.scalar(
         select(ReadingProgress).where(ReadingProgress.book_id == book_id)
@@ -234,15 +232,11 @@ def get_chat_history(
 @router.delete("/{book_id}/chat/history", response_model=ChatClearResponse)
 def clear_chat_history(
     book_id: UUID,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
 ) -> ChatClearResponse:
-    """Clear persisted conversation history for a book."""
-    book = db.get(Book, book_id)
-    if book is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    """Clear persisted conversation history for a book owned by the current user."""
+    book = _get_book_or_404(db, book_id, current_user)
 
     conversation = db.scalar(
         select(ChatConversation).where(ChatConversation.book_id == book_id)
@@ -275,6 +269,7 @@ def clear_chat_history(
 def chat_with_book(
     book_id: UUID,
     payload: ChatRequest,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     storage: StorageBackend = Depends(get_storage_backend),
@@ -289,13 +284,8 @@ def chat_with_book(
             detail=f"Question must be {settings.chat_max_question_chars} characters or fewer.",
         )
 
-    # 1. Validate book.
-    book = db.get(Book, book_id)
-    if book is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Book not found.",
-        )
+    # 1. Validate book ownership.
+    book = _get_book_or_404(db, book_id, current_user)
 
     # 2. Retrieve persisted reading progress (never trust client completion/boundary).
     progress = db.scalar(

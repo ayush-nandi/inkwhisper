@@ -1,10 +1,12 @@
 import io
+import time
 import uuid
 import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -22,6 +24,26 @@ from app.services.sarvam import (
     SarvamServiceError,
     get_sarvam_client,
 )
+
+TEST_SUPABASE_URL = "https://auth-test.supabase.co"
+TEST_HS_SECRET = "dummy-hs256-jwt-secret-never-log-this-value-123456"
+TEST_ISSUER = f"{TEST_SUPABASE_URL}/auth/v1"
+
+
+def _make_auth_headers() -> dict:
+    token = jwt.encode(
+        {
+            "sub": "11111111-1111-1111-1111-111111111111",
+            "email": "reader@example.com",
+            "role": "authenticated",
+            "aud": "authenticated",
+            "iss": TEST_ISSUER,
+            "exp": int(time.time()) + 3600,
+        },
+        TEST_HS_SECRET,
+        algorithm="HS256",
+    )
+    return {"Authorization": f"Bearer {token}"}
 
 
 def build_multi_chapter_epub() -> bytes:
@@ -150,10 +172,14 @@ def recap_env(tmp_path: Path):
         expire_on_commit=False,
     )
     test_settings = Settings(
+        _env_file=None,
+        storage_backend="local",
         storage_dir=str(tmp_path),
         max_epub_size_bytes=2 * 1024 * 1024,
         sarvam_api_key="test-key",
         sarvam_model="sarvam-105b",
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
     captured: list[dict] = []
 
@@ -195,6 +221,7 @@ def _upload_and_save_progress(
     upload = client.post(
         "/api/v1/books",
         files={"file": ("amber-lantern.epub", epub_bytes, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
     assert upload.status_code == 201
     book_id = upload.json()["id"]
@@ -206,6 +233,7 @@ def _upload_and_save_progress(
             "chapter_href": chapter_href,
             "progress_percent": progress_percent,
         },
+        headers=_make_auth_headers(),
     )
     assert prog.status_code == 200
     return book_id
@@ -222,7 +250,9 @@ def test_recap_extracts_only_text_before_saved_cfi_and_respects_spine_order(
     cfi = f"epubcfi(/6/8[itemref-ch2]!/4/2/1:{len(ch2_p0)})"
     book_id = _upload_and_save_progress(client, epub_bytes, cfi)
 
-    resp = client.post(f"/api/v1/books/{book_id}/recap")
+    resp = client.post(
+        f"/api/v1/books/{book_id}/recap", headers=_make_auth_headers()
+    )
 
     assert resp.status_code == 200
     body = resp.json()
@@ -315,7 +345,9 @@ def test_invalid_cfis_return_422_and_never_call_sarvam(
     epub_bytes = build_multi_chapter_epub()
     book_id = _upload_and_save_progress(client, epub_bytes, bad_cfi)
 
-    resp = client.post(f"/api/v1/books/{book_id}/recap")
+    resp = client.post(
+        f"/api/v1/books/{book_id}/recap", headers=_make_auth_headers()
+    )
 
     assert resp.status_code == 422
     assert "resolve saved reading location" in resp.json()["detail"].lower()
@@ -330,7 +362,9 @@ def test_empty_extracted_text_returns_422_without_calling_sarvam(recap_env) -> N
         client, epub_bytes, "epubcfi(/6/6!/4/2/1:0)", chapter_href="ch1.xhtml"
     )
 
-    resp = client.post(f"/api/v1/books/{book_id}/recap")
+    resp = client.post(
+        f"/api/v1/books/{book_id}/recap", headers=_make_auth_headers()
+    )
 
     assert resp.status_code == 422
     assert "no readable story text" in resp.json()["detail"].lower()
@@ -348,10 +382,13 @@ def test_recap_missing_book_and_missing_progress(recap_env) -> None:
     upload = client.post(
         "/api/v1/books",
         files={"file": ("no-progress.epub", epub_bytes, "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
     book_id = upload.json()["id"]
 
-    missing_progress_resp = client.post(f"/api/v1/books/{book_id}/recap")
+    missing_progress_resp = client.post(
+        f"/api/v1/books/{book_id}/recap", headers=_make_auth_headers()
+    )
     assert missing_progress_resp.status_code == 409
     assert "no saved reading progress" in missing_progress_resp.json()["detail"].lower()
     assert captured == []
@@ -373,7 +410,9 @@ def test_recap_propagates_sarvam_api_failure(recap_env) -> None:
 
     app.dependency_overrides[get_sarvam_client] = lambda: FailingSarvamClient()
 
-    resp = client.post(f"/api/v1/books/{book_id}/recap")
+    resp = client.post(
+        f"/api/v1/books/{book_id}/recap", headers=_make_auth_headers()
+    )
     assert resp.status_code == 504
     assert "timed out" in resp.json()["detail"].lower()
 

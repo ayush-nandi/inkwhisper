@@ -1,8 +1,10 @@
 import json
+import time
 import uuid
 from pathlib import Path
 
 import httpx
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -21,6 +23,24 @@ from tests.test_tts import make_wav_bytes
 TEST_SUPABASE_URL = "https://example-project.supabase.co"
 TEST_SECRET_KEY = "sb_secret_dummy_audio_key_never_log"
 TEST_BUCKET = "inkwhisper-books"
+TEST_HS_SECRET = "dummy-hs256-jwt-secret-never-log-this-value-123456"
+TEST_ISSUER = f"{TEST_SUPABASE_URL}/auth/v1"
+
+
+def _make_auth_headers() -> dict:
+    token = jwt.encode(
+        {
+            "sub": "11111111-1111-1111-1111-111111111111",
+            "email": "reader@example.com",
+            "role": "authenticated",
+            "aud": "authenticated",
+            "iss": TEST_ISSUER,
+            "exp": int(time.time()) + 3600,
+        },
+        TEST_HS_SECRET,
+        algorithm="HS256",
+    )
+    return {"Authorization": f"Bearer {token}"}
 
 
 class SignedSupabaseTransport:
@@ -96,6 +116,7 @@ def _upload_and_complete(client: TestClient, percent: float = 100.0) -> tuple[st
     upload = client.post(
         "/api/v1/books",
         files={"file": ("complete.epub", build_multi_chapter_epub(), "application/epub+zip")},
+        headers=_make_auth_headers(),
     )
     assert upload.status_code == 201
     book_id = upload.json()["id"]
@@ -103,6 +124,7 @@ def _upload_and_complete(client: TestClient, percent: float = 100.0) -> tuple[st
     prog = client.put(
         f"/api/v1/books/{book_id}/progress",
         json={"cfi": cfi, "chapter_href": "ch3.xhtml", "progress_percent": percent},
+        headers=_make_auth_headers(),
     )
     assert prog.status_code == 200
     return book_id, cfi
@@ -129,6 +151,7 @@ def supabase_audio_env(monkeypatch: pytest.MonkeyPatch):
         supabase_storage_bucket=TEST_BUCKET,
         supabase_signed_url_expires_seconds=900,
         sarvam_api_key="dummy-sarvam-key",
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
     tts_calls: list[str] = []
     sample_wav = make_wav_bytes(frame_count=200)
@@ -173,6 +196,7 @@ def test_full_recap_audio_cache_miss_uploads_and_cache_hit_skips_tts(
     first = client.post(
         f"/api/v1/books/{book_id}/recap/full/audio",
         json={"text": narration, "cfi": cfi},
+        headers=_make_auth_headers(),
     )
     assert first.status_code == 200
     body1 = first.json()
@@ -204,6 +228,7 @@ def test_full_recap_audio_cache_miss_uploads_and_cache_hit_skips_tts(
     second = client.post(
         f"/api/v1/books/{book_id}/recap/full/audio",
         json={"text": narration, "cfi": cfi},
+        headers=_make_auth_headers(),
     )
     assert second.status_code == 200
     body2 = second.json()
@@ -257,6 +282,7 @@ def test_full_recap_audio_upload_and_sign_failures(supabase_audio_env) -> None:
     upload_fail = client.post(
         f"/api/v1/books/{book_id}/recap/full/audio",
         json={"text": "Narration that fails upload.", "cfi": cfi},
+        headers=_make_auth_headers(),
     )
     assert upload_fail.status_code == 502
     assert TEST_SECRET_KEY not in upload_fail.text
@@ -267,6 +293,7 @@ def test_full_recap_audio_upload_and_sign_failures(supabase_audio_env) -> None:
     sign_fail = client.post(
         f"/api/v1/books/{book_id}/recap/full/audio",
         json={"text": "Narration that fails sign.", "cfi": cfi},
+        headers=_make_auth_headers(),
     )
     assert sign_fail.status_code == 502
     assert TEST_SECRET_KEY not in sign_fail.text
@@ -285,6 +312,7 @@ def test_full_recap_audio_rejects_incomplete_or_missing_books(supabase_audio_env
     incomplete = client.post(
         f"/api/v1/books/{book_id}/recap/full/audio",
         json={"text": "Hello.", "cfi": cfi},
+        headers=_make_auth_headers(),
     )
     assert incomplete.status_code == 409
     assert tts_calls == []
@@ -297,6 +325,7 @@ def test_short_recap_audio_endpoint_remains_inline_wav(supabase_audio_env) -> No
     resp = client.post(
         f"/api/v1/books/{book_id}/recap/audio",
         json={"text": "Short spoiler-free recap.", "cfi": cfi},
+        headers=_make_auth_headers(),
     )
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "audio/wav"
@@ -312,6 +341,8 @@ def test_local_mode_caches_and_streams_full_recap_audio(tmp_path: Path) -> None:
         storage_backend="local",
         storage_dir=str(tmp_path),
         sarvam_api_key="dummy-key",
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
     tts_calls: list[str] = []
     sample_wav = make_wav_bytes(frame_count=150)
@@ -342,6 +373,7 @@ def test_local_mode_caches_and_streams_full_recap_audio(tmp_path: Path) -> None:
         first = client.post(
             f"/api/v1/books/{book_id}/recap/full/audio",
             json={"text": "Local full recap.", "cfi": cfi},
+            headers=_make_auth_headers(),
         )
         assert first.status_code == 200
         data1 = first.json()
@@ -349,7 +381,7 @@ def test_local_mode_caches_and_streams_full_recap_audio(tmp_path: Path) -> None:
         assert data1["expires_in"] is None
         assert data1["audio_url"].startswith(f"/api/v1/books/{book_id}/recap/full/audio/")
 
-        stream = client.get(data1["audio_url"])
+        stream = client.get(data1["audio_url"], headers=_make_auth_headers())
         assert stream.status_code == 200
         assert stream.headers["content-type"] == "audio/wav"
         assert stream.content == sample_wav
@@ -357,6 +389,7 @@ def test_local_mode_caches_and_streams_full_recap_audio(tmp_path: Path) -> None:
         second = client.post(
             f"/api/v1/books/{book_id}/recap/full/audio",
             json={"text": "Local full recap.", "cfi": cfi},
+            headers=_make_auth_headers(),
         )
         assert second.status_code == 200
         assert second.json()["cached"] is True
@@ -484,6 +517,7 @@ def test_full_recap_audio_single_flight_deduplicates_concurrent_requests(
         supabase_storage_bucket=TEST_BUCKET,
         supabase_signed_url_expires_seconds=900,
         sarvam_api_key="dummy-sarvam-key",
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
     tts_calls: list[str] = []
 
@@ -518,11 +552,13 @@ def test_full_recap_audio_single_flight_deduplicates_concurrent_requests(
                 client.post,
                 f"/api/v1/books/{book_id}/recap/full/audio",
                 json={"text": narration, "cfi": cfi},
+                headers=_make_auth_headers(),
             )
             f2 = pool.submit(
                 client.post,
                 f"/api/v1/books/{book_id}/recap/full/audio",
                 json={"text": narration, "cfi": cfi},
+                headers=_make_auth_headers(),
             )
             r1, r2 = f1.result(), f2.result()
 
@@ -549,6 +585,8 @@ def test_full_recap_audio_rejects_stale_text_when_saved_recap_exists(
         storage_backend="local",
         storage_dir=str(tmp_path),
         sarvam_api_key="dummy-key",
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
     )
     tts_calls: list[str] = []
 
@@ -588,7 +626,9 @@ def test_full_recap_audio_rejects_stale_text_when_saved_recap_exists(
     client = TestClient(app)
     try:
         book_id, cfi = _upload_and_complete(client, 100.0)
-        recap_resp = client.post(f"/api/v1/books/{book_id}/recap/full")
+        recap_resp = client.post(
+            f"/api/v1/books/{book_id}/recap/full", headers=_make_auth_headers()
+        )
         assert recap_resp.status_code == 200
         canonical = recap_resp.json()["narration_text"]
 
@@ -596,6 +636,7 @@ def test_full_recap_audio_rejects_stale_text_when_saved_recap_exists(
         stale_resp = client.post(
             f"/api/v1/books/{book_id}/recap/full/audio",
             json={"text": "Outdated recap narration from an old tab.", "cfi": cfi},
+            headers=_make_auth_headers(),
         )
         assert stale_resp.status_code == 409
         assert tts_calls == []
@@ -605,6 +646,7 @@ def test_full_recap_audio_rejects_stale_text_when_saved_recap_exists(
         ok_resp = client.post(
             f"/api/v1/books/{book_id}/recap/full/audio",
             json={"text": canonical, "cfi": cfi},
+            headers=_make_auth_headers(),
         )
         assert ok_resp.status_code == 200
         assert tts_calls == [canonical]

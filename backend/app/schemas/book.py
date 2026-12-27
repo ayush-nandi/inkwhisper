@@ -18,10 +18,20 @@ class BookResponse(BaseModel):
     updated_at: datetime
 
     @classmethod
-    def from_book(cls, book: Book, api_v1_prefix: str) -> "BookResponse":
-        cover_url = (
-            f"{api_v1_prefix}/books/{book.id}/cover" if book.cover_path else None
-        )
+    def from_book(
+        cls,
+        book: Book,
+        api_v1_prefix: str,
+        *,
+        cover_url_override: str | None = None,
+        use_override: bool = False,
+    ) -> "BookResponse":
+        if use_override:
+            cover_url = cover_url_override
+        else:
+            cover_url = (
+                f"{api_v1_prefix}/books/{book.id}/cover" if book.cover_path else None
+            )
         return cls(
             id=book.id,
             title=book.title,
