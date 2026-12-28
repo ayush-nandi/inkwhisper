@@ -19,6 +19,10 @@ backend/storage/
 # IDE
 .vscode/
 .idea/
+.kilo/
+
+# Skills
+.taste-skill/
 
 # OS
 .DS_Store

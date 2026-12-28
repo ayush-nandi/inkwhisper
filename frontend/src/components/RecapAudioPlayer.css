@@ -1,0 +1,216 @@
+.recap-player {
+  padding: 14px 15px 12px;
+  background: var(--r-panel, var(--parchment));
+  border: 1px solid var(--r-border, var(--rule));
+  border-radius: var(--r-md);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.recap-player-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.recap-player-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--r-ink, var(--ink));
+}
+
+.recap-player-label svg {
+  color: var(--r-accent, var(--accent));
+  flex-shrink: 0;
+}
+
+.recap-player-status {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--r-muted, var(--muted));
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.recap-player-status.is-error {
+  color: var(--r-error, var(--status-error));
+}
+
+.recap-player-body {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.recap-player-btn {
+  appearance: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: none;
+  background: var(--r-accent, var(--accent));
+  color: var(--r-accent-text, var(--accent-text));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color var(--t-fast) var(--ease),
+    transform var(--t-fast) var(--ease),
+    opacity var(--t-fast) var(--ease);
+}
+
+.recap-player-btn:hover:not(:disabled) {
+  background: var(--r-accent-hover, var(--accent-hover));
+}
+
+.recap-player-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.recap-player-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.recap-player-btn svg.is-play-icon {
+  margin-left: 2px;
+}
+
+/* Waveform seek track */
+.recap-player-track-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.recap-waveform {
+  position: relative;
+  height: 30px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+  border-radius: var(--r-xs);
+  user-select: none;
+}
+
+.recap-waveform.is-disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.recap-waveform:focus-visible {
+  outline: 2px solid var(--r-accent, var(--accent));
+  outline-offset: 3px;
+}
+
+.recap-waveform-layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2.5px;
+  pointer-events: none;
+}
+
+.recap-waveform-layer--played {
+  clip-path: inset(0 calc(100% - var(--progress, 0%)) 0 0);
+}
+
+.recap-wave-bar {
+  flex: 1;
+  min-width: 2px;
+  max-width: 4px;
+  border-radius: 999px;
+  background: var(--r-border-strong, var(--rule-strong));
+  transform-origin: center;
+  transition: opacity var(--t-fast) var(--ease);
+}
+
+.recap-waveform-layer--played .recap-wave-bar {
+  background: var(--r-accent, var(--accent));
+}
+
+.recap-waveform.is-playing .recap-wave-bar {
+  animation: iw-wave-pulse 1.35s var(--ease) infinite;
+  animation-delay: var(--bar-delay, 0ms);
+}
+
+.recap-waveform:not(.is-playing) .recap-wave-bar {
+  animation: none;
+}
+
+@keyframes iw-wave-pulse {
+  0%,
+  100% {
+    transform: scaleY(1);
+  }
+  50% {
+    transform: scaleY(0.76);
+  }
+}
+
+/* Timestamps */
+.recap-player-times {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--r-muted, var(--muted));
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+/* Idle / Generate CTA state */
+.recap-player-idle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.recap-player-hint {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--r-muted, var(--muted));
+}
+
+/* Error block */
+.recap-player-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--r-border, var(--rule));
+}
+
+.recap-player-error p {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--r-error, var(--status-error));
+}
+
+.recap-player-audio-el {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recap-waveform.is-playing .recap-wave-bar {
+    animation: none;
+  }
+}

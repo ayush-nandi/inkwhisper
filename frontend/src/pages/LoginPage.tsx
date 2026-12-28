@@ -1,6 +1,8 @@
 import { type FormEvent, useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
+import { BrandMark } from '../components/BrandMark'
 import { GoogleIcon } from '../components/GoogleIcon'
+import { IconArrowLeft } from '../components/Icons'
 import { useAuth } from '../hooks/useAuth'
 import '../App.css'
 import './AuthPages.css'
@@ -67,106 +69,153 @@ export function LoginPage() {
   const isBusy = submitting || googleLoading
 
   return (
-    <div className="auth-page">
-      <main className="auth-card">
-        <div className="auth-brand">
-          <Link to="/" className="auth-brand-link">
-            <h1>InkWhisper</h1>
-          </Link>
-          <p className="auth-subtitle">Log in to your reading companion</p>
+    <div className="auth-shell">
+      <aside className="auth-editorial" aria-label="About InkWhisper">
+        <Link to="/" className="brand-lockup">
+          <BrandMark size={26} />
+          <span>InkWhisper</span>
+        </Link>
+
+        <div className="auth-editorial-center">
+          <h2 className="auth-editorial-title">
+            A quiet room for every book you own.
+          </h2>
+          <p className="auth-editorial-copy">
+            Pick up on the exact page you left off, generate spoiler-aware
+            recaps, and revisit chapters without losing your place.
+          </p>
         </div>
 
-        {!isConfigured && (
-          <div className="auth-notice auth-notice-error" role="alert">
-            Supabase Auth is not configured yet. Set{' '}
-            <code>VITE_SUPABASE_URL</code> and{' '}
-            <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> in{' '}
-            <code>frontend/.env</code>.
+        <div>
+          <div className="auth-spine-row" aria-hidden="true">
+            <span className="auth-spine auth-spine--1" />
+            <span className="auth-spine auth-spine--2" />
+            <span className="auth-spine auth-spine--3" />
+            <span className="auth-spine auth-spine--4" />
+            <span className="auth-spine auth-spine--5" />
           </div>
-        )}
+          <p className="auth-editorial-meta">PERSONAL EPUB COMPANION</p>
+        </div>
+      </aside>
 
-        {formError && (
-          <div className="auth-notice auth-notice-error" role="alert">
-            {formError}
-          </div>
-        )}
+      <main className="auth-main">
+        <div className="auth-mobile-brand">
+          <Link to="/" className="brand-lockup">
+            <BrandMark size={24} />
+            <span>InkWhisper</span>
+          </Link>
+        </div>
 
-        <form className="auth-form" onSubmit={(e) => void handleSubmit(e)} noValidate>
-          <div className="auth-field">
-            <label htmlFor="login-email">Email</label>
-            <input
-              id="login-email"
-              className="auth-input"
-              type="email"
-              autoComplete="email"
-              value={email}
-              onChange={(event) => setEmail(event.target.value)}
-              placeholder="you@example.com"
-              disabled={isBusy}
-              required
-            />
+        <div className="auth-panel">
+          <div className="auth-header">
+            <h1>Welcome back</h1>
+            <p className="auth-subtitle">Log in to return to your shelf.</p>
           </div>
 
-          <div className="auth-field">
-            <label htmlFor="login-password">Password</label>
-            <div className="auth-password-wrapper">
+          {!isConfigured && (
+            <div className="auth-notice auth-notice-error" role="alert">
+              Supabase Auth is not configured yet. Set{' '}
+              <code>VITE_SUPABASE_URL</code> and{' '}
+              <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> in{' '}
+              <code>frontend/.env</code>.
+            </div>
+          )}
+
+          {formError && (
+            <div className="auth-notice auth-notice-error" role="alert">
+              {formError}
+            </div>
+          )}
+
+          <form
+            className="auth-form"
+            onSubmit={(e) => void handleSubmit(e)}
+            noValidate
+          >
+            <div className="auth-field">
+              <label htmlFor="login-email">Email</label>
               <input
-                id="login-password"
+                id="login-email"
                 className="auth-input"
-                type={showPassword ? 'text' : 'password'}
-                autoComplete="current-password"
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                placeholder="Enter your password"
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+                placeholder="you@example.com"
                 disabled={isBusy}
                 required
               />
-              <button
-                type="button"
-                className="auth-password-toggle"
-                onClick={() => setShowPassword((prev) => !prev)}
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
-                aria-pressed={showPassword}
-                disabled={isBusy}
-              >
-                {showPassword ? 'Hide' : 'Show'}
-              </button>
             </div>
+
+            <div className="auth-field">
+              <label htmlFor="login-password">Password</label>
+              <div className="auth-password-wrapper">
+                <input
+                  id="login-password"
+                  className="auth-input"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  placeholder="Enter your password"
+                  disabled={isBusy}
+                  required
+                />
+                <button
+                  type="button"
+                  className="auth-password-toggle"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  aria-pressed={showPassword}
+                  disabled={isBusy}
+                >
+                  {showPassword ? 'Hide' : 'Show'}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              className="btn btn--primary btn--lg auth-submit"
+              disabled={isBusy}
+            >
+              {submitting && <span className="spinner" aria-hidden="true" />}
+              <span>{submitting ? 'Logging in…' : 'Log in'}</span>
+            </button>
+          </form>
+
+          <div className="auth-divider" aria-hidden="true">
+            or
           </div>
 
           <button
-            type="submit"
-            className="primary-button auth-submit"
+            type="button"
+            className="btn btn--outline btn--lg auth-google-btn"
+            onClick={() => void handleGoogleSignIn()}
             disabled={isBusy}
           >
-            {submitting ? 'Logging in…' : 'Log in'}
+            {googleLoading ? (
+              <span className="spinner" aria-hidden="true" />
+            ) : (
+              <GoogleIcon />
+            )}
+            <span>
+              {googleLoading ? 'Redirecting…' : 'Continue with Google'}
+            </span>
           </button>
-        </form>
 
-        <div className="auth-divider" aria-hidden="true">
-          or
+          <p className="auth-footer">
+            New to InkWhisper? <Link to="/signup">Create an account</Link>
+          </p>
         </div>
 
-        <button
-          type="button"
-          className="secondary-button auth-google-btn"
-          onClick={() => void handleGoogleSignIn()}
-          disabled={isBusy}
-        >
-          <GoogleIcon />
-          <span>
-            {googleLoading ? 'Redirecting…' : 'Continue with Google'}
-          </span>
-        </button>
-
-        <p className="auth-footer">
-          New to InkWhisper? <Link to="/signup">Create an account</Link>
+        <p className="auth-back-home">
+          <Link to="/">
+            <IconArrowLeft size={14} />
+            <span>Back to home</span>
+          </Link>
         </p>
       </main>
-
-      <p className="auth-back-home">
-        <Link to="/">← Back to library</Link>
-      </p>
     </div>
   )
 }

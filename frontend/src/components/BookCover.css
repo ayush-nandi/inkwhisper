@@ -1,0 +1,117 @@
+.book-cover-frame {
+  position: relative;
+  aspect-ratio: 2 / 3;
+  width: 100%;
+  border-radius: 2px var(--r-sm) var(--r-sm) 2px;
+  overflow: hidden;
+  background: var(--parchment);
+  box-shadow: var(--shadow-book);
+  transition:
+    transform var(--t-med) var(--ease),
+    box-shadow var(--t-med) var(--ease);
+}
+
+/* Subtle physical spine crease along the left edge */
+.book-cover-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 10px;
+  background: linear-gradient(
+    90deg,
+    rgba(32, 33, 31, 0.22) 0%,
+    rgba(255, 255, 255, 0.14) 24%,
+    rgba(32, 33, 31, 0.08) 44%,
+    transparent 100%
+  );
+  pointer-events: none;
+}
+
+.book-cover-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* Typographic cloth-bound fallback edition */
+.book-cover-fallback {
+  width: 100%;
+  height: 100%;
+  padding: 12% 11% 11% 15%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  position: relative;
+  color: var(--cover-ink, #f5f1e8);
+  background-color: var(--cover-bg, #2e3439);
+  background-image:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.04) 0%, rgba(0, 0, 0, 0.12) 100%);
+}
+
+.book-cover-fallback-rule {
+  position: absolute;
+  inset: 7% 7% 7% 11%;
+  border: 1px solid currentColor;
+  opacity: 0.26;
+  pointer-events: none;
+}
+
+.book-cover-fallback-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.06em;
+  opacity: 0.72;
+}
+
+.book-cover-fallback-title {
+  font-family: var(--font-serif);
+  font-size: clamp(0.95rem, 1.35vw, 1.2rem);
+  font-weight: 500;
+  line-height: 1.22;
+  letter-spacing: -0.012em;
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-wrap: balance;
+  margin-block: auto;
+  padding-block: 8px;
+}
+
+.book-cover-fallback-author {
+  font-family: var(--font-sans);
+  font-size: 0.7rem;
+  letter-spacing: 0.03em;
+  opacity: 0.8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Archival cloth palette */
+.book-cover-tone-0 { --cover-bg: #6b2d26; --cover-ink: #f4efe4; } /* Oxblood cloth */
+.book-cover-tone-1 { --cover-bg: #2e4038; --cover-ink: #f0ece2; } /* Forest buckram */
+.book-cover-tone-2 { --cover-bg: #2f3a47; --cover-ink: #eff1f2; } /* Slate linen */
+.book-cover-tone-3 { --cover-bg: #4a3a2f; --cover-ink: #f4ede1; } /* Umber calf */
+.book-cover-tone-4 { --cover-bg: #3b3544; --cover-ink: #f1edf4; } /* Aubergine cloth */
+.book-cover-tone-5 { --cover-bg: #2c2d2a; --cover-ink: #f3efe6; } /* Charcoal edition */
+.book-cover-tone-6 { --cover-bg: #8e6c38; --cover-ink: #faf6ee; } /* Ochre linen */
+.book-cover-tone-7 { --cover-bg: #ddd3c0; --cover-ink: #262522; } /* Unbleached parchment */
+
+.book-cover-frame--sm .book-cover-fallback-title {
+  font-size: 0.85rem;
+  -webkit-line-clamp: 4;
+}
+
+.book-cover-frame--sm .book-cover-fallback-top,
+.book-cover-frame--sm .book-cover-fallback-author {
+  font-size: 0.58rem;
+}
+
+.book-cover-frame--lg .book-cover-fallback-title {
+  font-size: clamp(1.15rem, 1.8vw, 1.5rem);
+}

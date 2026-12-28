@@ -6,6 +6,7 @@ import {
   type ChatMessage,
   type ChatSourceReference,
 } from '../services/books'
+import { IconX } from './Icons'
 import './BookChatDrawer.css'
 
 const STARTER_QUESTIONS = [
@@ -323,7 +324,7 @@ export function BookChatDrawer({
             onClick={onClose}
             aria-label="Close book chat"
           >
-            ×
+            <IconX size={17} />
           </button>
         </div>
       </div>

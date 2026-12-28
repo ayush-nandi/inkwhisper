@@ -6,6 +6,19 @@ import ePub, {
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { BookChatDrawer } from '../components/BookChatDrawer'
+import { RecapAudioPlayer } from '../components/RecapAudioPlayer'
+import {
+  IconArrowLeft,
+  IconBookmark,
+  IconChevronLeft,
+  IconChevronRight,
+  IconList,
+  IconMessage,
+  IconMoon,
+  IconSliders,
+  IconSun,
+  IconX,
+} from '../components/Icons'
 import {
   ApiError,
   fetchBook,
@@ -303,25 +316,43 @@ const FONT_SIZE_STORAGE_KEY = 'inkwhisper.reader.fontSize'
 
 const READER_THEMES: Record<ReaderTheme, Record<string, Record<string, string>>> = {
   light: {
-    body: {
-      color: '#1d1b18',
-      background: '#faf8f5',
-      'line-height': '1.65',
+    'body.light': {
+      color: '#20211f',
+      background: '#f5f1e8',
+      'line-height': '1.7',
     },
-    'a, a:link, a:visited': {
-      color: '#334e68',
+    'body.light a, body.light a:link, body.light a:visited': {
+      color: '#a6382d',
     },
   },
   dark: {
-    body: {
-      color: '#e8e3da',
-      background: '#161513',
-      'line-height': '1.65',
+    'body.dark': {
+      color: '#e8e2d7',
+      background: '#191815',
+      'line-height': '1.7',
     },
-    'a, a:link, a:visited': {
-      color: '#8fb3d4',
+    'body.dark a, body.dark a:link, body.dark a:visited': {
+      color: '#df8c7e',
     },
   },
+}
+
+// epubjs appends a separate <style id="epubjs-inserted-css-<name>"> per theme
+// and never removes or reorders earlier ones, so switching back to a previously
+// used theme loses the cascade to the later <style> tag and duplicates rules.
+function clearReaderThemeStylesheets(rendition: Rendition): void {
+  const contentsResult: unknown = rendition.getContents()
+  const contentsList = Array.isArray(contentsResult)
+    ? contentsResult
+    : [contentsResult]
+  for (const contents of contentsList) {
+    const doc = (contents as { document?: Document } | null | undefined)?.document
+    if (!doc) {
+      continue
+    }
+    doc.getElementById('epubjs-inserted-css-light')?.remove()
+    doc.getElementById('epubjs-inserted-css-dark')?.remove()
+  }
 }
 
 function readStoredTheme(): ReaderTheme {
@@ -356,13 +387,76 @@ function normalizeHref(href: string): string {
   return href.split('#')[0].replace(/^\.\//, '').replace(/^\//, '').toLowerCase()
 }
 
+function normalizeFullHref(href: string): string {
+  return href.replace(/^\.\//, '').replace(/^\//, '').toLowerCase()
+}
+
+function matchesBaseHref(activeBase: string, itemBase: string): boolean {
+  if (!itemBase) {
+    return false
+  }
+  return activeBase === itemBase || activeBase.endsWith(`/${itemBase}`)
+}
+
+function findActiveTocKey(items: NavItem[], activeHref: string | null): string | null {
+  if (!activeHref) {
+    return null
+  }
+  const fullTarget = normalizeFullHref(activeHref)
+  const baseTarget = normalizeHref(activeHref)
+
+  const searchExact = (nodes: NavItem[], prefix = ''): string | null => {
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i]
+      const key = prefix ? `${prefix}-${i}` : `${i}`
+      if (node.href && normalizeFullHref(node.href) === fullTarget) {
+        return key
+      }
+      if (node.subitems && node.subitems.length > 0) {
+        const nested = searchExact(node.subitems, key)
+        if (nested) {
+          return nested
+        }
+      }
+    }
+    return null
+  }
+
+  if (fullTarget.includes('#')) {
+    const exactMatch = searchExact(items)
+    if (exactMatch) {
+      return exactMatch
+    }
+  }
+
+  const searchBase = (nodes: NavItem[], prefix = ''): string | null => {
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i]
+      const key = prefix ? `${prefix}-${i}` : `${i}`
+      if (node.href && matchesBaseHref(baseTarget, normalizeHref(node.href))) {
+        return key
+      }
+      if (node.subitems && node.subitems.length > 0) {
+        const nested = searchBase(node.subitems, key)
+        if (nested) {
+          return nested
+        }
+      }
+    }
+    return null
+  }
+
+  return searchBase(items)
+}
+
 function findChapterLabel(items: NavItem[], chapterHref: string | null): string | null {
   if (!chapterHref) {
     return null
   }
   const target = normalizeHref(chapterHref)
   for (const item of items) {
-    if (normalizeHref(item.href) === target || target.endsWith(normalizeHref(item.href))) {
+    const itemBase = normalizeHref(item.href)
+    if (matchesBaseHref(target, itemBase)) {
       return item.label.trim()
     }
     if (item.subitems && item.subitems.length > 0) {
@@ -377,38 +471,45 @@ function findChapterLabel(items: NavItem[], chapterHref: string | null): string 
 
 interface TocListProps {
   items: NavItem[]
-  activeHref: string | null
+  activeKey: string | null
   onSelect: (href: string) => void
   depth?: number
+  prefix?: string
 }
 
-function TocList({ items, activeHref, onSelect, depth = 0 }: TocListProps) {
-  const normalizedActive = activeHref ? normalizeHref(activeHref) : null
-
+function TocList({
+  items,
+  activeKey,
+  onSelect,
+  depth = 0,
+  prefix = '',
+}: TocListProps) {
   return (
     <ul className={depth === 0 ? 'toc-list' : 'toc-sublist'}>
-      {items.map((item) => {
-        const normalizedItem = normalizeHref(item.href)
-        const isActive =
-          normalizedActive !== null &&
-          (normalizedActive === normalizedItem ||
-            normalizedActive.endsWith(normalizedItem))
+      {items.map((item, index) => {
+        const nodeKey = prefix ? `${prefix}-${index}` : `${index}`
+        const isActive = activeKey === nodeKey
+        const isNested = depth > 0
+        const hasChildren = Boolean(item.subitems && item.subitems.length > 0)
 
         return (
-          <li key={`${item.id}-${item.href}`}>
+          <li key={`${nodeKey}-${item.href}`} className="toc-node">
             <button
               type="button"
-              className={`toc-item ${isActive ? 'toc-item-active' : ''}`}
+              className={`toc-item ${isNested ? 'toc-item-nested' : 'toc-item-top'} ${isActive ? 'toc-item-active' : ''}`}
+              aria-current={isActive ? 'location' : undefined}
+              data-toc-active={isActive ? 'true' : undefined}
               onClick={() => onSelect(item.href)}
             >
-              {item.label.trim()}
+              <span className="toc-item-label">{item.label.trim()}</span>
             </button>
-            {item.subitems && item.subitems.length > 0 && (
+            {hasChildren && (
               <TocList
-                items={item.subitems}
-                activeHref={activeHref}
+                items={item.subitems!}
+                activeKey={activeKey}
                 onSelect={onSelect}
                 depth={depth + 1}
+                prefix={nodeKey}
               />
             )}
           </li>
@@ -444,6 +545,9 @@ export function ReaderPage() {
   const [loadState, setLoadState] = useState<LoadState>({ status: 'loading' })
   const [tocItems, setTocItems] = useState<NavItem[]>([])
   const [tocOpen, setTocOpen] = useState(false)
+  const tocScrollRef = useRef<HTMLDivElement | null>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const settingsWrapRef = useRef<HTMLDivElement | null>(null)
   const [theme, setTheme] = useState<ReaderTheme>(readStoredTheme)
   const [fontSize, setFontSize] = useState<number>(readStoredFontSize)
   const [progressPercent, setProgressPercent] = useState<number>(0)
@@ -471,6 +575,9 @@ export function ReaderPage() {
   const fullAudioInFlightRef = useRef(false)
   const audioObjectUrlRef = useRef<string | null>(null)
   const audioElementRef = useRef<HTMLAudioElement | null>(null)
+  const handleAudioElementChange = useCallback((el: HTMLAudioElement | null) => {
+    audioElementRef.current = el
+  }, [])
   const currentRecapCfiRef = useRef<string | null>(null)
   const refreshedSignedUrlKeyRef = useRef<string | null>(null)
 
@@ -676,6 +783,55 @@ export function ReaderPage() {
     )
     setRecapOpen(false)
   }, [])
+
+  // Close display popover on outside click and close overlays on Escape.
+  useEffect(() => {
+    if (!settingsOpen && !tocOpen && !recapOpen && !chatOpen) {
+      return
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        settingsOpen &&
+        settingsWrapRef.current &&
+        !settingsWrapRef.current.contains(event.target as Node)
+      ) {
+        setSettingsOpen(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') {
+        return
+      }
+      if (settingsOpen) {
+        setSettingsOpen(false)
+      } else if (chatOpen) {
+        setChatOpen(false)
+      } else if (recapOpen) {
+        handleCloseRecap()
+      } else if (tocOpen) {
+        setTocOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [settingsOpen, tocOpen, recapOpen, chatOpen, handleCloseRecap])
+
+  // Bring the active chapter into view once when the Contents panel opens.
+  useEffect(() => {
+    if (!tocOpen) {
+      return
+    }
+    const container = tocScrollRef.current
+    if (!container) {
+      return
+    }
+    const activeEl = container.querySelector<HTMLElement>('[data-toc-active="true"]')
+    activeEl?.scrollIntoView({ block: 'nearest' })
+  }, [tocOpen])
 
   // Load book metadata, saved progress, and EPUB bytes from the backend.
   useEffect(() => {
@@ -1347,30 +1503,15 @@ export function ReaderPage() {
     }
   }, [loadState, scheduleSave, invalidateRecapAudio, markUserNavigation])
 
-  // Apply theme changes while preserving the exact current EPUB CFI location.
+  // Apply theme changes in place without stale epubjs stylesheet ordering or moving CFI.
   useEffect(() => {
     const rendition = renditionRef.current
     if (!rendition || lastAppliedThemeRef.current === theme) {
       return
     }
     lastAppliedThemeRef.current = theme
+    clearReaderThemeStylesheets(rendition)
     rendition.themes.select(theme)
-    if (restorationStateRef.current !== 'ready') {
-      return
-    }
-    const anchorCfi = currentCfiRef.current
-    if (anchorCfi) {
-      suppressSaveCountRef.current += 1
-      void rendition
-        .display(anchorCfi)
-        .then(() => waitForLayoutSettle())
-        .finally(() => {
-          suppressSaveCountRef.current = Math.max(
-            0,
-            suppressSaveCountRef.current - 1,
-          )
-        })
-    }
   }, [theme])
 
   // Apply font-size changes while preserving the exact current EPUB CFI location.
@@ -2080,6 +2221,18 @@ export function ReaderPage() {
     })
   }
 
+  const handleRequestFullAudio = () => {
+    if (fullRecapState.status === 'ready') {
+      void handleListenToFullRecap(fullRecapState.data)
+    }
+  }
+
+  const handleReportFullAudioError = (audio: HTMLAudioElement) => {
+    if (fullRecapState.status === 'ready') {
+      handleFullAudioPlaybackError(fullRecapState.data, audio)
+    }
+  }
+
   const isRecapBusy =
     recapState.status === 'saving_location' ||
     recapState.status === 'generating'
@@ -2090,6 +2243,7 @@ export function ReaderPage() {
     isBookAtEnd || progressPercent >= COMPLETION_THRESHOLD_PERCENT
 
   const currentChapterLabel = findChapterLabel(tocItems, chapterHref)
+  const activeTocKey = findActiveTocKey(tocItems, chapterHref)
 
   if (!bookId) {
     return (
@@ -2109,11 +2263,15 @@ export function ReaderPage() {
     return (
       <div className={`reader-shell reader-theme-${theme}`}>
         <header className="reader-toolbar">
-          <Link to="/" className="reader-back-link">
-            ← Library
-          </Link>
+          <div className="reader-toolbar-left">
+            <Link to="/" className="reader-back-link">
+              <IconArrowLeft size={16} />
+              <span className="reader-label-desktop">Library</span>
+            </Link>
+          </div>
         </header>
         <div className="reader-state" aria-live="polite">
+          <span className="spinner reader-state-spinner" aria-hidden="true" />
           <h1>Opening book…</h1>
           <p>Loading your EPUB and saved reading position.</p>
         </div>
@@ -2125,14 +2283,17 @@ export function ReaderPage() {
     return (
       <div className={`reader-shell reader-theme-${theme}`}>
         <header className="reader-toolbar">
-          <Link to="/" className="reader-back-link">
-            ← Library
-          </Link>
+          <div className="reader-toolbar-left">
+            <Link to="/" className="reader-back-link">
+              <IconArrowLeft size={16} />
+              <span className="reader-label-desktop">Library</span>
+            </Link>
+          </div>
         </header>
         <div className="reader-state" role="alert">
           <h1>Book not found</h1>
           <p>{loadState.message}</p>
-          <Link to="/" className="reader-action-link">
+          <Link to="/" className="reader-btn reader-btn-primary">
             Back to Library
           </Link>
         </div>
@@ -2144,9 +2305,12 @@ export function ReaderPage() {
     return (
       <div className={`reader-shell reader-theme-${theme}`}>
         <header className="reader-toolbar">
-          <Link to="/" className="reader-back-link">
-            ← Library
-          </Link>
+          <div className="reader-toolbar-left">
+            <Link to="/" className="reader-back-link">
+              <IconArrowLeft size={16} />
+              <span className="reader-label-desktop">Library</span>
+            </Link>
+          </div>
         </header>
         <div className="reader-state" role="alert">
           <h1>Could not open book</h1>
@@ -2178,17 +2342,24 @@ export function ReaderPage() {
             to="/"
             className="reader-back-link"
             onClick={() => flushPendingSave(true)}
+            aria-label="Back to library"
           >
-            ← Library
+            <IconArrowLeft size={16} />
+            <span className="reader-label-desktop">Library</span>
           </Link>
           <button
             type="button"
-            className="reader-btn"
-            onClick={() => setTocOpen((open) => !open)}
+            className={`reader-btn reader-btn-quiet ${tocOpen ? 'is-active' : ''}`}
+            onClick={() => {
+              setSettingsOpen(false)
+              setTocOpen((open) => !open)
+            }}
             aria-expanded={tocOpen}
             aria-controls="reader-toc-drawer"
+            aria-label="Table of contents"
           >
-            Contents
+            <IconList size={16} />
+            <span className="reader-label-desktop">Contents</span>
           </button>
         </div>
 
@@ -2204,72 +2375,158 @@ export function ReaderPage() {
         </div>
 
         <div className="reader-toolbar-right">
-          <div className="font-controls" aria-label="Font size controls">
+          <div className="reader-settings-wrap" ref={settingsWrapRef}>
             <button
               type="button"
-              className="reader-btn reader-btn-compact"
-              onClick={() => handleFontSizeChange(-FONT_SIZE_STEP)}
-              disabled={fontSize <= MIN_FONT_SIZE}
-              aria-label="Decrease font size"
+              className={`reader-btn reader-btn-quiet ${settingsOpen ? 'is-active' : ''}`}
+              onClick={() => setSettingsOpen((open) => !open)}
+              aria-expanded={settingsOpen}
+              aria-haspopup="dialog"
+              aria-label="Reading appearance settings"
+              title="Appearance"
             >
-              A−
+              <IconSliders size={16} />
+              <span className="reader-label-desktop">Display</span>
             </button>
-            <span className="font-size-value" aria-live="polite">
-              {fontSize}%
-            </span>
-            <button
-              type="button"
-              className="reader-btn reader-btn-compact"
-              onClick={() => handleFontSizeChange(FONT_SIZE_STEP)}
-              disabled={fontSize >= MAX_FONT_SIZE}
-              aria-label="Increase font size"
-            >
-              A+
-            </button>
+
+            {settingsOpen && (
+              <div
+                className="reader-popover"
+                role="dialog"
+                aria-label="Display settings"
+              >
+                <div className="reader-popover-group">
+                  <span className="reader-popover-label">Text size</span>
+                  <div className="font-controls" aria-label="Font size controls">
+                    <button
+                      type="button"
+                      className="reader-btn reader-btn-compact"
+                      onClick={() => handleFontSizeChange(-FONT_SIZE_STEP)}
+                      disabled={fontSize <= MIN_FONT_SIZE}
+                      aria-label="Decrease font size"
+                    >
+                      A−
+                    </button>
+                    <span className="font-size-value" aria-live="polite">
+                      {fontSize}%
+                    </span>
+                    <button
+                      type="button"
+                      className="reader-btn reader-btn-compact"
+                      onClick={() => handleFontSizeChange(FONT_SIZE_STEP)}
+                      disabled={fontSize >= MAX_FONT_SIZE}
+                      aria-label="Increase font size"
+                    >
+                      A+
+                    </button>
+                  </div>
+                </div>
+
+                <div className="reader-popover-group">
+                  <span className="reader-popover-label">Paper tone</span>
+                  <div className="reader-theme-switch" role="group" aria-label="Theme">
+                    <button
+                      type="button"
+                      className={`reader-theme-opt ${theme === 'light' ? 'is-active' : ''}`}
+                      onClick={() => {
+                        if (theme !== 'light') {
+                          handleToggleTheme()
+                        }
+                      }}
+                      aria-pressed={theme === 'light'}
+                    >
+                      <IconSun size={14} />
+                      <span>Paper</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`reader-theme-opt ${theme === 'dark' ? 'is-active' : ''}`}
+                      onClick={() => {
+                        if (theme !== 'dark') {
+                          handleToggleTheme()
+                        }
+                      }}
+                      aria-pressed={theme === 'dark'}
+                    >
+                      <IconMoon size={14} />
+                      <span>Night</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <button
             type="button"
-            className="reader-btn"
-            onClick={handleToggleChat}
+            className={`reader-btn reader-btn-quiet ${chatOpen ? 'is-active' : ''}`}
+            onClick={() => {
+              setSettingsOpen(false)
+              handleToggleChat()
+            }}
             disabled={!isReadyToRead}
             aria-expanded={chatOpen}
+            aria-label="Book chat"
+            title="Book chat"
           >
-            Chat
+            <IconMessage size={16} />
+            <span className="reader-label-desktop">Chat</span>
           </button>
 
           <button
             type="button"
-            className="reader-btn reader-btn-primary"
-            onClick={() => void handleRequestRecap()}
+            className={`reader-btn reader-btn-primary ${recapOpen && recapMode === 'partial' ? 'is-active' : ''}`}
+            onClick={() => {
+              setSettingsOpen(false)
+              void handleRequestRecap()
+            }}
             disabled={!isReadyToRead || isRecapBusy || isFullRecapBusy}
+            aria-label="Recap so far"
           >
-            {isRecapBusy ? 'Recapping…' : 'Recap so far'}
+            {isRecapBusy ? (
+              <span className="spinner" aria-hidden="true" />
+            ) : (
+              <IconBookmark size={15} />
+            )}
+            <span className="reader-label-recap">
+              {isRecapBusy ? 'Recapping…' : 'Recap'}
+            </span>
           </button>
 
           {isBookCompleted && (
             <button
               type="button"
               className="reader-btn reader-btn-complete"
-              onClick={() => void handleRequestFullBookRecap()}
+              onClick={() => {
+                setSettingsOpen(false)
+                void handleRequestFullBookRecap()
+              }}
               disabled={!isReadyToRead || isRecapBusy || isFullRecapBusy}
+              aria-label="Full Book Recap"
             >
-              {isFullRecapBusy ? 'Generating…' : 'Full Book Recap'}
+              <span className="reader-label-desktop">
+                {isFullRecapBusy ? 'Generating…' : 'Full recap'}
+              </span>
+              <span className="reader-label-mobile">Full</span>
             </button>
           )}
-
-          <button
-            type="button"
-            className="reader-btn"
-            onClick={handleToggleTheme}
-            aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`}
-          >
-            {theme === 'light' ? 'Dark' : 'Light'}
-          </button>
         </div>
       </header>
 
       <div className="reader-body">
+        {(tocOpen || recapOpen) && (
+          <div
+            className="reader-mobile-backdrop"
+            aria-hidden="true"
+            onClick={() => {
+              setTocOpen(false)
+              if (recapOpen) {
+                handleCloseRecap()
+              }
+            }}
+          />
+        )}
+
         {tocOpen && (
           <aside
             id="reader-toc-drawer"
@@ -2284,18 +2541,20 @@ export function ReaderPage() {
                 onClick={() => setTocOpen(false)}
                 aria-label="Close table of contents"
               >
-                ×
+                <IconX size={17} />
               </button>
             </div>
-            {tocItems.length > 0 ? (
-              <TocList
-                items={tocItems}
-                activeHref={chapterHref}
-                onSelect={handleSelectChapter}
-              />
-            ) : (
-              <p className="toc-empty">No table of contents available.</p>
-            )}
+            <div className="toc-scroll" ref={tocScrollRef}>
+              {tocItems.length > 0 ? (
+                <TocList
+                  items={tocItems}
+                  activeKey={activeTocKey}
+                  onSelect={handleSelectChapter}
+                />
+              ) : (
+                <p className="toc-empty">No table of contents available.</p>
+              )}
+            </div>
           </aside>
         )}
 
@@ -2307,7 +2566,7 @@ export function ReaderPage() {
             disabled={!isReadyToRead}
             aria-label="Previous page"
           >
-            ‹
+            <IconChevronLeft size={22} />
           </button>
 
           <div className="reader-viewport-wrapper">
@@ -2330,7 +2589,7 @@ export function ReaderPage() {
             disabled={!isReadyToRead}
             aria-label="Next page"
           >
-            ›
+            <IconChevronRight size={22} />
           </button>
         </main>
 
@@ -2350,22 +2609,49 @@ export function ReaderPage() {
                 onClick={handleCloseRecap}
                 aria-label="Close recap panel"
               >
-                ×
+                <IconX size={17} />
               </button>
             </div>
+
+            {isBookCompleted && (
+              <div className="recap-mode-tabs" role="tablist" aria-label="Recap scope">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={recapMode === 'partial'}
+                  className={`recap-mode-tab ${recapMode === 'partial' ? 'is-active' : ''}`}
+                  onClick={() => void handleRequestRecap()}
+                  disabled={!isReadyToRead || isRecapBusy || isFullRecapBusy}
+                >
+                  So far
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={recapMode === 'full'}
+                  className={`recap-mode-tab ${recapMode === 'full' ? 'is-active' : ''}`}
+                  onClick={() => void handleRequestFullBookRecap()}
+                  disabled={!isReadyToRead || isRecapBusy || isFullRecapBusy}
+                >
+                  Full book
+                </button>
+              </div>
+            )}
 
             <div className="recap-content">
               {recapMode === 'full' ? (
                 <>
                   {fullRecapState.status === 'saving_location' && (
                     <p className="recap-status">
+                      <span className="spinner" aria-hidden="true" />
                       Confirming completion status…
                     </p>
                   )}
 
                   {fullRecapState.status === 'generating' && (
                     <p className="recap-status">
-                      Loading saved recap or summarizing the complete book…
+                      <span className="spinner" aria-hidden="true" />
+                      Summarizing the complete book…
                       {fullRecapElapsedSec > 0 ? ` (${fullRecapElapsedSec}s)` : ''}
                     </p>
                   )}
@@ -2402,7 +2688,7 @@ export function ReaderPage() {
                     return (
                       <>
                         <p className="recap-meta">
-                          Complete book ·{' '}
+                          Complete book &middot;{' '}
                           <strong>{fullRecap.chapters_included}</strong>{' '}
                           {fullRecap.chapters_included === 1
                             ? 'chapter'
@@ -2413,95 +2699,71 @@ export function ReaderPage() {
                           {fullRecap.cached ? ' · Cached' : ''}
                         </p>
 
-                        <div className="recap-audio-section">
-                          <button
-                            type="button"
-                            className="reader-btn recap-listen-btn"
-                            onClick={() => void handleListenToFullRecap(fullRecap)}
-                            disabled={isAudioLoading || !currentCfi}
-                          >
-                            {isAudioLoading
-                              ? fullAudioElapsedSec > 0
-                                ? `Preparing audio… (${fullAudioElapsedSec}s)`
-                                : 'Preparing audio…'
-                              : hasReadyAudio
-                                ? 'Replay full recap'
-                                : 'Listen to full recap'}
-                          </button>
-
-                          {audioError && (
-                            <div className="recap-audio-error" role="alert">
-                              <p>{audioError}</p>
-                              <button
-                                type="button"
-                                className="reader-btn"
-                                onClick={() =>
-                                  void handleListenToFullRecap(fullRecap)
-                                }
-                                disabled={isAudioLoading}
-                              >
-                                Retry audio
-                              </button>
-                            </div>
-                          )}
-
-                          {hasReadyAudio && (
-                            <audio
-                              ref={audioElementRef}
-                              className="recap-audio-player"
-                              controls
-                              preload="metadata"
-                              src={recapAudioState.audioUrl}
-                              onLoadStart={(event) => {
-                                console.debug('[InkWhisper:fullAudio] player:loadstart', {
-                                  bookId,
-                                  networkState: event.currentTarget.networkState,
-                                  readyState: event.currentTarget.readyState,
-                                  url: summarizeAudioUrl(recapAudioState.audioUrl),
-                                })
-                              }}
-                              onLoadedMetadata={(event) => {
-                                console.debug('[InkWhisper:fullAudio] player:loadedmetadata', {
-                                  bookId,
-                                  duration: Number.isFinite(event.currentTarget.duration)
-                                    ? event.currentTarget.duration
-                                    : null,
-                                  readyState: event.currentTarget.readyState,
-                                })
-                              }}
-                              onCanPlay={(event) => {
-                                console.debug('[InkWhisper:fullAudio] player:canplay', {
-                                  bookId,
-                                  readyState: event.currentTarget.readyState,
-                                })
-                              }}
-                              onWaiting={(event) => {
-                                console.debug('[InkWhisper:fullAudio] player:waiting', {
-                                  bookId,
-                                  networkState: event.currentTarget.networkState,
-                                  readyState: event.currentTarget.readyState,
-                                })
-                              }}
-                              onStalled={(event) => {
-                                console.debug('[InkWhisper:fullAudio] player:stalled', {
-                                  bookId,
-                                  networkState: event.currentTarget.networkState,
-                                  readyState: event.currentTarget.readyState,
-                                })
-                              }}
-                              onPlaying={() => {
-                                console.debug('[InkWhisper:fullAudio] player:playing', { bookId })
-                              }}
-                              onEnded={() => {
-                                console.debug('[InkWhisper:fullAudio] player:ended', { bookId })
-                              }}
-                              onError={(event) =>
-                                handleFullAudioPlaybackError(fullRecap, event.currentTarget)
-                              }
-                              aria-label="Full book voice recap player"
-                            />
-                          )}
-                        </div>
+                        <RecapAudioPlayer
+                          label="Voice recap"
+                          audioUrl={hasReadyAudio ? recapAudioState.audioUrl : null}
+                          isGenerating={isAudioLoading}
+                          onAudioElementChange={handleAudioElementChange}
+                          generatingText={
+                            fullAudioElapsedSec > 0
+                              ? `Preparing (${fullAudioElapsedSec}s)`
+                              : 'Preparing…'
+                          }
+                          errorMessage={audioError}
+                          disabled={!currentCfi}
+                          preload="metadata"
+                          ariaLabel="Full book voice recap player"
+                          onRequestGenerate={handleRequestFullAudio}
+                          onLoadStart={(event) => {
+                            if (!hasReadyAudio) {
+                              return
+                            }
+                            console.debug('[InkWhisper:fullAudio] player:loadstart', {
+                              bookId,
+                              networkState: event.currentTarget.networkState,
+                              readyState: event.currentTarget.readyState,
+                              url: summarizeAudioUrl(recapAudioState.audioUrl),
+                            })
+                          }}
+                          onLoadedMetadata={(event) => {
+                            console.debug('[InkWhisper:fullAudio] player:loadedmetadata', {
+                              bookId,
+                              duration: Number.isFinite(event.currentTarget.duration)
+                                ? event.currentTarget.duration
+                                : null,
+                              readyState: event.currentTarget.readyState,
+                            })
+                          }}
+                          onCanPlay={(event) => {
+                            console.debug('[InkWhisper:fullAudio] player:canplay', {
+                              bookId,
+                              readyState: event.currentTarget.readyState,
+                            })
+                          }}
+                          onWaiting={(event) => {
+                            console.debug('[InkWhisper:fullAudio] player:waiting', {
+                              bookId,
+                              networkState: event.currentTarget.networkState,
+                              readyState: event.currentTarget.readyState,
+                            })
+                          }}
+                          onStalled={(event) => {
+                            console.debug('[InkWhisper:fullAudio] player:stalled', {
+                              bookId,
+                              networkState: event.currentTarget.networkState,
+                              readyState: event.currentTarget.readyState,
+                            })
+                          }}
+                          onPlaying={() => {
+                            console.debug('[InkWhisper:fullAudio] player:playing', { bookId })
+                          }}
+                          onEnded={() => {
+                            console.debug('[InkWhisper:fullAudio] player:ended', { bookId })
+                          }}
+                          onError={(event) =>
+                            handleReportFullAudioError(event.currentTarget)
+                          }
+                        />
 
                         <div className="full-recap-sections">
                           {fullRecap.overall_story && (
@@ -2557,12 +2819,14 @@ export function ReaderPage() {
                 <>
                   {recapState.status === 'saving_location' && (
                     <p className="recap-status">
+                      <span className="spinner" aria-hidden="true" />
                       Saving your current reading position…
                     </p>
                   )}
 
                   {recapState.status === 'generating' && (
                     <p className="recap-status">
+                      <span className="spinner" aria-hidden="true" />
                       Generating a spoiler-free recap up to your current page…
                     </p>
                   )}
@@ -2601,7 +2865,7 @@ export function ReaderPage() {
                     return (
                       <>
                         <p className="recap-meta">
-                          Covers through{' '}
+                          Through{' '}
                           <strong>
                             {Math.round(activeRecap.progress_percent)}%
                           </strong>
@@ -2613,57 +2877,21 @@ export function ReaderPage() {
                             : ''}
                         </p>
 
-                        <div className="recap-audio-section">
-                          {positionChanged ? (
-                            <p className="recap-audio-stale">
-                              Reading position changed. Generate a fresh recap
-                              for updated audio.
-                            </p>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                className="reader-btn recap-listen-btn"
-                                onClick={() =>
-                                  void handleListenToRecap(activeRecap)
-                                }
-                                disabled={isAudioLoading}
-                              >
-                                {isAudioLoading
-                                  ? 'Generating audio…'
-                                  : hasReadyAudio
-                                    ? 'Replay recap'
-                                    : 'Listen to recap'}
-                              </button>
-
-                              {audioError && (
-                                <div className="recap-audio-error" role="alert">
-                                  <p>{audioError}</p>
-                                  <button
-                                    type="button"
-                                    className="reader-btn"
-                                    onClick={() =>
-                                      void handleListenToRecap(activeRecap)
-                                    }
-                                    disabled={isAudioLoading}
-                                  >
-                                    Retry audio
-                                  </button>
-                                </div>
-                              )}
-
-                              {hasReadyAudio && (
-                                <audio
-                                  ref={audioElementRef}
-                                  className="recap-audio-player"
-                                  controls
-                                  src={recapAudioState.audioUrl}
-                                  aria-label="Voice recap player"
-                                />
-                              )}
-                            </>
-                          )}
-                        </div>
+                        <RecapAudioPlayer
+                          label="Voice recap"
+                          audioUrl={hasReadyAudio ? recapAudioState.audioUrl : null}
+                          isGenerating={isAudioLoading}
+                          onAudioElementChange={handleAudioElementChange}
+                          generatingText="Preparing…"
+                          errorMessage={audioError}
+                          staleNotice={
+                            positionChanged
+                              ? 'Reading position changed. Generate a fresh recap for updated audio.'
+                              : null
+                          }
+                          ariaLabel="Voice recap player"
+                          onRequestGenerate={() => void handleListenToRecap(activeRecap)}
+                        />
 
                         <div className="recap-paragraphs">
                           {activeRecap.recap
