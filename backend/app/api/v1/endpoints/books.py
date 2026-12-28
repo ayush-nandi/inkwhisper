@@ -25,6 +25,7 @@ from app.core.languages import (
 from app.db.session import get_db
 from app.models.book import Book
 from app.models.chat import ChatConversation, ChatMessage
+from app.models.podcast import PodcastEpisode, PodcastSegment
 from app.models.reading_progress import ReadingProgress
 from app.schemas.book import BookLanguageUpdate, BookResponse
 from app.schemas.reading_progress import ReadingProgressResponse, ReadingProgressUpdate
@@ -40,11 +41,18 @@ from app.services.epub import (
     parse_and_validate_epub,
     sanitize_original_filename,
 )
-from app.services.epub_text import (
-    CfiResolutionError,
-    extract_full_book_text,
-    extract_text_up_to_cfi,
-    resolve_reading_boundary,
+from app.services.document_text import (
+    extract_document_full_text,
+    extract_document_text_up_to_location,
+    is_pdf_book,
+    resolve_document_reading_boundary,
+)
+from app.services.epub_text import CfiResolutionError
+from app.services.pdf import (
+    NO_TEXT_PDF_MESSAGE,
+    InvalidPdfError,
+    parse_and_validate_pdf,
+    sanitize_pdf_filename,
 )
 from app.services.retrieval import ensure_book_indexed
 from app.services.sarvam import (
@@ -59,6 +67,7 @@ from app.services.sarvam_tts import (
 )
 from app.services.storage import (
     EPUB_MEDIA_TYPE,
+    PDF_MEDIA_TYPE,
     StorageBackend,
     StorageError,
     StorageNotFoundError,
@@ -404,7 +413,86 @@ async def upload_book(
     settings: Settings = Depends(get_settings),
     storage: StorageBackend = Depends(get_storage_backend),
 ) -> BookResponse:
-    """Upload, validate, extract metadata from, and store an EPUB book."""
+    """Upload, validate, extract metadata from, and store an EPUB or PDF book."""
+    raw_name = (file.filename or "").strip()
+    is_pdf = raw_name.lower().endswith(".pdf")
+
+    if is_pdf:
+        try:
+            original_filename = sanitize_pdf_filename(file.filename)
+            pdf_bytes = await _read_upload_with_limit(file, settings.max_pdf_size_bytes)
+            pdf_meta = parse_and_validate_pdf(
+                pdf_bytes,
+                original_filename,
+                max_pages=settings.max_pdf_pages,
+            )
+        except InvalidPdfError as exc:
+            await file.close()
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        except InvalidEpubError as exc:
+            await file.close()
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        existing_dup = db.scalar(
+            select(Book).where(
+                Book.owner_id == current_user.user_id,
+                Book.format == "pdf",
+                Book.content_hash == pdf_meta.content_hash,
+            )
+        )
+        if existing_dup is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"This PDF is already in your library as '{existing_dup.title}'.",
+            )
+
+        book_id = uuid.uuid4()
+        try:
+            stored = storage.save_pdf_file(book_id=book_id, pdf_bytes=pdf_bytes)
+        except StorageError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        book = Book(
+            id=book_id,
+            owner_id=current_user.user_id,
+            title=pdf_meta.title,
+            author=pdf_meta.author,
+            format="pdf",
+            page_count=pdf_meta.page_count,
+            content_hash=pdf_meta.content_hash,
+            extraction_status=pdf_meta.extraction_status,
+            extraction_error=pdf_meta.extraction_error,
+            original_filename=original_filename,
+            stored_file_path=stored.stored_file_path,
+            cover_path=None,
+            detected_language=pdf_meta.detected_language,
+            language=pdf_meta.detected_language,
+            language_detection_source=pdf_meta.language_detection_source,
+        )
+        try:
+            db.add(book)
+            db.commit()
+            db.refresh(book)
+        except SQLAlchemyError as exc:
+            db.rollback()
+            storage.cleanup_book_files(stored)
+            logger.exception("Failed to save PDF book record to database")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to save book metadata.",
+            ) from exc
+
+        if pdf_meta.extraction_status == "ready":
+            try:
+                ensure_book_indexed(db, book, pdf_bytes, settings)
+            except Exception:
+                logger.warning(
+                    "Initial PDF chat indexing failed after upload; will retry lazily (book_id=%s)",
+                    book.id,
+                )
+
+        return _build_book_response(book, settings, storage)
+
     try:
         original_filename = sanitize_original_filename(file.filename)
         epub_bytes = await _read_upload_with_limit(file, settings.max_epub_size_bytes)
@@ -429,6 +517,11 @@ async def upload_book(
         owner_id=current_user.user_id,
         title=metadata.title,
         author=metadata.author,
+        format="epub",
+        page_count=None,
+        content_hash=None,
+        extraction_status="ready",
+        extraction_error=None,
         original_filename=original_filename,
         stored_file_path=stored.stored_file_path,
         cover_path=stored.cover_path,
@@ -558,11 +651,11 @@ def get_book_file(
     db: Session = Depends(get_db),
     storage: StorageBackend = Depends(get_storage_backend),
 ) -> Response:
-    """Stream the stored EPUB inline from the configured private storage backend."""
+    """Stream the stored EPUB or PDF inline from the configured private storage backend."""
     book = _get_book_or_404(db, book_id, current_user)
 
     try:
-        epub_bytes = storage.read_object(book.stored_file_path)
+        file_bytes = storage.read_object(book.stored_file_path)
     except StorageNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -571,14 +664,60 @@ def get_book_file(
     except StorageError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
+    media_type = PDF_MEDIA_TYPE if is_pdf_book(book) else EPUB_MEDIA_TYPE
     return Response(
-        content=epub_bytes,
-        media_type=EPUB_MEDIA_TYPE,
+        content=file_bytes,
+        media_type=media_type,
         headers={
             "Content-Disposition": "inline",
             "Cache-Control": "private, no-store",
         },
     )
+
+
+@router.delete("/{book_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_book(
+    book_id: UUID,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
+    db: Session = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage_backend),
+) -> Response:
+    """Delete a book owned by the current user along with extracted data and stored files."""
+    book = _get_book_or_404(db, book_id, current_user)
+
+    keys_to_delete: list[str] = [book.stored_file_path]
+    if book.cover_path:
+        keys_to_delete.append(book.cover_path)
+
+    episodes = db.scalars(
+        select(PodcastEpisode).where(PodcastEpisode.book_id == book.id)
+    ).all()
+    ep_ids = [ep.id for ep in episodes]
+    for ep in episodes:
+        if ep.audio_storage_key:
+            keys_to_delete.append(ep.audio_storage_key)
+    if ep_ids:
+        segments = db.scalars(
+            select(PodcastSegment).where(PodcastSegment.episode_id.in_(ep_ids))
+        ).all()
+        for seg in segments:
+            if seg.audio_storage_key:
+                keys_to_delete.append(seg.audio_storage_key)
+
+    try:
+        db.delete(book)
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Failed to delete book record (book_id=%s)", book_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete book.",
+        ) from exc
+
+    # Best-effort cleanup of private storage objects after DB deletion succeeds.
+    storage.delete_objects(keys_to_delete)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{book_id}/progress", response_model=ReadingProgressResponse)
@@ -670,8 +809,14 @@ def create_book_recap(
     except StorageError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
+    if book.extraction_status == "no_text":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=book.extraction_error or NO_TEXT_PDF_MESSAGE,
+        )
+
     try:
-        extracted = extract_text_up_to_cfi(epub_bytes, progress.cfi)
+        extracted = extract_document_text_up_to_location(book, epub_bytes, progress.cfi)
     except CfiResolutionError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -704,7 +849,7 @@ def create_book_recap(
     boundary_spine: int | None = None
     boundary_char: int | None = None
     try:
-        boundary = resolve_reading_boundary(epub_bytes, progress.cfi)
+        boundary = resolve_document_reading_boundary(book, epub_bytes, progress.cfi)
         boundary_spine = boundary.spine_index
         boundary_char = boundary.char_offset
     except CfiResolutionError:
@@ -1046,9 +1191,15 @@ def create_full_book_recap(
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
         storage_read_ms = int(round((time.perf_counter() - storage_started_at) * 1000))
 
+        if book.extraction_status == "no_text":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=book.extraction_error or NO_TEXT_PDF_MESSAGE,
+            )
+
         extract_started_at = time.perf_counter()
         try:
-            extracted = extract_full_book_text(epub_bytes)
+            extracted = extract_document_full_text(book, epub_bytes)
         except CfiResolutionError as exc:
             logger.warning(
                 "Full-book recap extraction failed (book_id=%s, extract_ms=%d, total_ms=%d)",

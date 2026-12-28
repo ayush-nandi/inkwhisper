@@ -410,7 +410,14 @@ export function PodcastStudioPage() {
     <div className={`ps-shell ${theme === 'dark' ? 'ps-theme-dark' : ''}`}>
       <header className="ps-topbar">
         <div className="ps-topbar-left">
-          <Link to={`/reader/${options.book_id}`} className="ps-back-link">
+          <Link
+            to={
+              options.book_format === 'pdf'
+                ? `/pdf/${options.book_id}`
+                : `/reader/${options.book_id}`
+            }
+            className="ps-back-link"
+          >
             <IconArrowLeft size={15} />
             <span>Reader</span>
           </Link>
@@ -461,7 +468,14 @@ export function PodcastStudioPage() {
                 style={{ width: `${Math.min(100, options.progress_percent)}%` }}
               />
             </div>
-            <Link to={`/reader/${options.book_id}`} className="ps-primary-btn">
+            <Link
+              to={
+                options.book_format === 'pdf'
+                  ? `/pdf/${options.book_id}`
+                  : `/reader/${options.book_id}`
+              }
+              className="ps-primary-btn"
+            >
               Continue reading
             </Link>
           </section>

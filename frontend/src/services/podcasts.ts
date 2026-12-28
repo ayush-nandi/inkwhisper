@@ -24,6 +24,7 @@ export interface PodcastOptionsResponse {
   book_id: string
   book_title: string
   book_author: string | null
+  book_format?: 'epub' | 'pdf'
   eligible: boolean
   progress_percent: number
   required_percent: number

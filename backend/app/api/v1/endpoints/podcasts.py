@@ -54,7 +54,9 @@ from app.schemas.podcast import (
     PodcastPlaybackSegmentResponse,
     PodcastScriptSchema,
 )
+from app.services.document_text import is_pdf_book
 from app.services.epub_text import CfiResolutionError, extract_full_book_text
+from app.services.pdf import NO_TEXT_PDF_MESSAGE, extract_pdf_full_text
 from app.services.podcast_assembly import (
     PODCAST_EPISODE_MANIFEST_VERSION,
     PodcastAssemblyError,
@@ -262,6 +264,7 @@ def get_podcast_options(
         book_id=book.id,
         book_title=book.title,
         book_author=book.author,
+        book_format="pdf" if is_pdf_book(book) else "epub",
         eligible=eligible,
         progress_percent=pct,
         required_percent=required,
@@ -428,8 +431,14 @@ def advance_podcast_episode(
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
         try:
-            epub_bytes = storage.read_object(book.stored_file_path)
-            extracted = extract_full_book_text(epub_bytes)
+            if book.extraction_status == "no_text":
+                raise CfiResolutionError(book.extraction_error or NO_TEXT_PDF_MESSAGE)
+            file_bytes = storage.read_object(book.stored_file_path)
+            extracted = (
+                extract_pdf_full_text(file_bytes)
+                if is_pdf_book(book)
+                else extract_full_book_text(file_bytes)
+            )
             if not extracted.text.strip():
                 raise CfiResolutionError("No readable story text found in this book.")
             logger.info(

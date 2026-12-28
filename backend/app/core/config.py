@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     supabase_jwt_secret: str | None = None
     supabase_jwt_audience: str = "authenticated"
     max_epub_size_bytes: int = 50 * 1024 * 1024
+    max_pdf_size_bytes: int = 50 * 1024 * 1024
+    max_pdf_pages: int = 1200
     sarvam_api_key: str | None = None
     sarvam_model: str = "sarvam-105b"
     sarvam_api_url: str = "https://api.sarvam.ai/v2/chat/completions"
@@ -87,11 +89,11 @@ class Settings(BaseSettings):
     def covers_storage_path(self) -> Path:
         return self.storage_path / "covers"
 
-    @field_validator("max_epub_size_bytes")
+    @field_validator("max_epub_size_bytes", "max_pdf_size_bytes", "max_pdf_pages")
     @classmethod
     def validate_max_epub_size(cls, value: int) -> int:
         if value <= 0:
-            raise ValueError("max_epub_size_bytes must be a positive integer")
+            raise ValueError("File size and page limits must be positive integers")
         return value
 
     @field_validator("storage_backend", mode="before")

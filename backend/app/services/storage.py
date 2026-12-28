@@ -18,6 +18,7 @@ from app.core.config import Settings, get_settings
 logger = logging.getLogger(__name__)
 
 EPUB_MEDIA_TYPE = "application/epub+zip"
+PDF_MEDIA_TYPE = "application/pdf"
 MP3_MEDIA_TYPE = "audio/mpeg"
 JSON_MEDIA_TYPE = "application/json"
 
@@ -64,6 +65,10 @@ def content_type_for_extension(extension: str) -> str:
 
 def build_book_object_key(book_id: UUID) -> str:
     return f"books/{book_id}/book.epub"
+
+
+def build_pdf_object_key(book_id: UUID) -> str:
+    return f"books/{book_id}/book.pdf"
 
 
 def build_cover_object_key(book_id: UUID, extension: str) -> str:
@@ -368,6 +373,20 @@ class StorageBackend(ABC):
         return StoredBookFiles(
             stored_file_path=epub_key,
             cover_path=cover_key,
+        )
+
+    def save_pdf_file(
+        self,
+        *,
+        book_id: UUID,
+        pdf_bytes: bytes,
+    ) -> StoredBookFiles:
+        """Persist a PDF book under a deterministic private per-book key."""
+        pdf_key = build_pdf_object_key(book_id)
+        self.put_object(pdf_key, pdf_bytes, PDF_MEDIA_TYPE)
+        return StoredBookFiles(
+            stored_file_path=pdf_key,
+            cover_path=None,
         )
 
     def cleanup_book_files(self, stored: StoredBookFiles) -> None:

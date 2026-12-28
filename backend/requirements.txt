@@ -26,6 +26,7 @@ pydantic_core==2.50.5
 pycparser==3.12
 Pygments==2.21.1
 PyJWT==2.15.1
+pypdf==7.4.2
 pytest==9.2.0
 python-dotenv==1.2.4
 python-multipart==0.0.37

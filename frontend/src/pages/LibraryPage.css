@@ -793,3 +793,91 @@
   background: var(--accent-soft);
   text-decoration: none;
 }
+
+.book-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.book-format-badge {
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--rule-strong);
+  color: var(--muted);
+  background: var(--surface);
+}
+
+.book-format-pdf {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.book-format-warn {
+  color: var(--status-loading);
+  border-color: var(--status-loading-border);
+  background: var(--status-loading-bg);
+}
+
+.book-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.book-delete-btn {
+  appearance: none;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease);
+}
+
+.book-delete-btn:hover {
+  color: var(--status-error);
+  background: var(--status-error-bg);
+}
+
+.book-delete-confirm {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.book-delete-yes,
+.book-delete-cancel {
+  appearance: none;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  padding: 3px 8px;
+  border-radius: var(--r-xs);
+  cursor: pointer;
+}
+
+.book-delete-yes {
+  border: 1px solid var(--status-error);
+  background: var(--status-error-bg);
+  color: var(--status-error);
+}
+
+.book-delete-cancel {
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+  color: var(--muted);
+}

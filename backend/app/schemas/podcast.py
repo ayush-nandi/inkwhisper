@@ -132,6 +132,7 @@ class PodcastOptionsResponse(BaseModel):
     book_id: UUID
     book_title: str
     book_author: str | None = None
+    book_format: Literal["epub", "pdf"] = "epub"
     eligible: bool
     progress_percent: float
     required_percent: float

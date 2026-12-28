@@ -42,10 +42,17 @@ export const FALLBACK_SUPPORTED_LANGUAGES: SupportedLanguage[] = [
   { code: 'te-IN', english_name: 'Telugu', native_name: 'తెలుగు', tts_supported: true, llm_supported: true },
 ]
 
+export type BookFormat = 'epub' | 'pdf'
+export type ExtractionStatus = 'ready' | 'no_text' | 'failed'
+
 export interface Book {
   id: string
   title: string
   author: string | null
+  format?: BookFormat
+  page_count?: number | null
+  extraction_status?: ExtractionStatus
+  extraction_error?: string | null
   original_filename: string
   cover_url: string | null
   detected_language?: string | null
@@ -53,6 +60,10 @@ export interface Book {
   language_detection_source?: string | null
   created_at: string
   updated_at: string
+}
+
+export function getBookReaderPath(book: Pick<Book, 'id' | 'format'>): string {
+  return book.format === 'pdf' ? `/pdf/${book.id}` : `/reader/${book.id}`
 }
 
 export interface ReadingProgress {
@@ -258,6 +269,20 @@ export async function uploadBook(file: File): Promise<Book> {
   }
 
   return (await response.json()) as Book
+}
+
+export async function deleteBook(bookId: string): Promise<void> {
+  const response = await authenticatedFetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}`,
+    { method: 'DELETE' },
+  )
+  if (!response.ok && response.status !== 204) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to delete book (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
 }
 
 export async function fetchReadingProgress(

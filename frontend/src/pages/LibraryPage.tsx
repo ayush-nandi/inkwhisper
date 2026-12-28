@@ -19,6 +19,7 @@ import {
   IconHeadphones,
   IconLogOut,
   IconSearch,
+  IconTrash,
   IconUpload,
   IconX,
 } from '../components/Icons'
@@ -26,9 +27,11 @@ import { LandingPage } from '../components/LandingPage'
 import { useAuth } from '../hooks/useAuth'
 import {
   ApiError,
+  deleteBook,
   fetchBooks,
   fetchReadingProgress,
   getBookCoverUrl,
+  getBookReaderPath,
   uploadBook,
   type Book,
   type ReadingProgress,
@@ -74,19 +77,34 @@ function getInitials(email: string | undefined): string {
 interface BookCardProps {
   book: Book
   progress: ReadingProgress | undefined
+  onDelete: (book: Book) => Promise<void>
 }
 
-function BookCard({ book, progress }: BookCardProps) {
+function BookCard({ book, progress, onDelete }: BookCardProps) {
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const coverUrl = getBookCoverUrl(book)
   const hasProgress = Boolean(progress?.has_progress)
   const pct = hasProgress ? Math.round(progress!.progress_percent) : 0
   const isCompleted = hasProgress && progress!.progress_percent >= COMPLETION_THRESHOLD_PERCENT
   const isPodcastReady =
     hasProgress && progress!.progress_percent >= PODCAST_COMPLETION_THRESHOLD_PERCENT
+  const readerPath = getBookReaderPath(book)
+  const formatLabel = book.format === 'pdf' ? 'PDF' : 'EPUB'
+
+  const handleConfirmDelete = async () => {
+    setDeleting(true)
+    try {
+      await onDelete(book)
+    } finally {
+      setDeleting(false)
+      setConfirmingDelete(false)
+    }
+  }
 
   return (
     <div className="book-card-wrap">
-      <Link to={`/reader/${book.id}`} className="book-card-link">
+      <Link to={readerPath} className="book-card-link">
         <BookCover
           title={book.title}
           author={book.author}
@@ -94,6 +112,16 @@ function BookCard({ book, progress }: BookCardProps) {
           seed={book.id}
         />
         <div className="book-info">
+          <div className="book-meta-row">
+            <span className={`book-format-badge book-format-${formatLabel.toLowerCase()}`}>
+              {formatLabel}
+            </span>
+            {book.format === 'pdf' && book.extraction_status === 'no_text' && (
+              <span className="book-format-badge book-format-warn" title={book.extraction_error ?? ''}>
+                Scanned
+              </span>
+            )}
+          </div>
           <h3 className="book-title" title={book.title}>
             {book.title}
           </h3>
@@ -117,16 +145,48 @@ function BookCard({ book, progress }: BookCardProps) {
           )}
         </div>
       </Link>
-      {isPodcastReady && (
-        <Link
-          to={`/podcast/${book.id}`}
-          className="book-podcast-link"
-          aria-label={`Open Podcast Studio for ${book.title}`}
-        >
-          <IconHeadphones size={13} />
-          <span>Podcast Studio</span>
-        </Link>
-      )}
+      <div className="book-card-actions">
+        {isPodcastReady && (
+          <Link
+            to={`/podcast/${book.id}`}
+            className="book-podcast-link"
+            aria-label={`Open Podcast Studio for ${book.title}`}
+          >
+            <IconHeadphones size={13} />
+            <span>Podcast Studio</span>
+          </Link>
+        )}
+        {confirmingDelete ? (
+          <div className="book-delete-confirm">
+            <button
+              type="button"
+              className="book-delete-yes"
+              onClick={() => void handleConfirmDelete()}
+              disabled={deleting}
+            >
+              {deleting ? 'Removing…' : 'Remove'}
+            </button>
+            <button
+              type="button"
+              className="book-delete-cancel"
+              onClick={() => setConfirmingDelete(false)}
+              disabled={deleting}
+            >
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="book-delete-btn"
+            onClick={() => setConfirmingDelete(true)}
+            aria-label={`Delete ${book.title}`}
+            title="Remove from library"
+          >
+            <IconTrash size={13} />
+          </button>
+        )}
+      </div>
     </div>
   )
 }
@@ -368,15 +428,37 @@ export function LibraryPage() {
     if (!file) {
       return
     }
-    if (
-      !file.name.toLowerCase().endsWith('.epub') &&
-      file.type !== 'application/epub+zip'
-    ) {
-      setUploadError('Please drop a valid .epub file.')
+    const lower = file.name.toLowerCase()
+    const isEpub = lower.endsWith('.epub') || file.type === 'application/epub+zip'
+    const isPdf = lower.endsWith('.pdf') || file.type === 'application/pdf'
+    if (!isEpub && !isPdf) {
+      setUploadError('Please drop a valid .epub or .pdf file.')
       return
     }
     void performUpload(file)
   }
+
+  const handleDeleteBook = useCallback(async (book: Book) => {
+    setUploadError(null)
+    try {
+      await deleteBook(book.id)
+      setLibrary((prev) =>
+        prev.status === 'ready'
+          ? { status: 'ready', books: prev.books.filter((item) => item.id !== book.id) }
+          : prev,
+      )
+      setProgressByBook((prev) => {
+        const next = { ...prev }
+        delete next[book.id]
+        return next
+      })
+      setUploadSuccess((prev) => (prev?.id === book.id ? null : prev))
+    } catch (error: unknown) {
+      setUploadError(
+        error instanceof Error ? error.message : 'Failed to remove book from library.',
+      )
+    }
+  }, [])
 
   const filteredBooks = useMemo(() => {
     if (library.status !== 'ready') {
@@ -463,7 +545,7 @@ export function LibraryPage() {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".epub,application/epub+zip"
+        accept=".epub,.pdf,application/epub+zip,application/pdf"
         className="visually-hidden"
         onChange={handleFileChange}
         disabled={isUploading}
@@ -709,7 +791,7 @@ export function LibraryPage() {
                       Added <strong>{uploadSuccess.title}</strong> to your
                       library.{' '}
                       <Link
-                        to={`/reader/${uploadSuccess.id}`}
+                        to={getBookReaderPath(uploadSuccess)}
                         className="alert-inline-link"
                       >
                         Open book
@@ -854,7 +936,7 @@ export function LibraryPage() {
 
                   <div className="continue-actions">
                     <Link
-                      to={`/reader/${continueEntry.book.id}`}
+                      to={getBookReaderPath(continueEntry.book)}
                       className="btn btn--primary"
                     >
                       <IconBookOpen size={16} />
@@ -997,6 +1079,7 @@ export function LibraryPage() {
                     key={book.id}
                     book={book}
                     progress={progressByBook[book.id]}
+                    onDelete={handleDeleteBook}
                   />
                 ))}
               </div>

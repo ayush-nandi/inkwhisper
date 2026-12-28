@@ -14,11 +14,11 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.models.book import Book
 from app.models.chat import BookChunk, BookIndexStatus
+from app.services.document_text import extract_document_indexed_chapters
 from app.services.epub_text import (
     CfiResolutionError,
     IndexedChapter,
     ReadingBoundary,
-    extract_indexed_chapters,
 )
 
 logger = logging.getLogger(__name__)
@@ -321,9 +321,9 @@ def ensure_book_indexed(
             status_row.error_message = None
 
         try:
-            chapters = extract_indexed_chapters(epub_bytes)
+            chapters = extract_document_indexed_chapters(book, epub_bytes)
             if not chapters:
-                raise CfiResolutionError("No readable story chapters found in EPUB.")
+                raise CfiResolutionError("No readable story chapters found in book.")
             content_hash = _compute_chapters_hash(chapters)
             drafts = build_chapter_chunks(
                 chapters,

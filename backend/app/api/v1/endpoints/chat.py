@@ -31,7 +31,9 @@ from app.schemas.chat import (
     ChatResponse,
     ChatSourceReference,
 )
-from app.services.epub_text import CfiResolutionError, ReadingBoundary, resolve_reading_boundary
+from app.services.document_text import resolve_document_reading_boundary
+from app.services.epub_text import CfiResolutionError, ReadingBoundary
+from app.services.pdf import NO_TEXT_PDF_MESSAGE
 from app.services.retrieval import (
     RETRIEVAL_MODE_LEXICAL,
     RetrievedPassage,
@@ -175,6 +177,11 @@ def index_book_content(
 ) -> BookIndexResponse:
     """Build or retry the persistent retrieval index for a book owned by the current user."""
     book = _get_book_or_404(db, book_id, current_user)
+    if book.extraction_status == "no_text":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=book.extraction_error or NO_TEXT_PDF_MESSAGE,
+        )
 
     try:
         epub_bytes = storage.read_object(book.stored_file_path)
@@ -191,7 +198,7 @@ def index_book_content(
     except CfiResolutionError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"Could not index EPUB content: {exc.message}",
+            detail=f"Could not index book content: {exc.message}",
         ) from exc
     except SQLAlchemyError as exc:
         raise HTTPException(
@@ -359,6 +366,11 @@ def chat_with_book(
 
     # 1. Validate book ownership.
     book = _get_book_or_404(db, book_id, current_user)
+    if book.extraction_status == "no_text":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=book.extraction_error or NO_TEXT_PDF_MESSAGE,
+        )
 
     # 2. Retrieve persisted reading progress (never trust client completion/boundary).
     progress = db.scalar(
@@ -415,7 +427,7 @@ def chat_with_book(
     if not is_completed:
         assert epub_bytes is not None
         try:
-            boundary = resolve_reading_boundary(epub_bytes, progress.cfi)
+            boundary = resolve_document_reading_boundary(book, epub_bytes, progress.cfi)
         except CfiResolutionError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
