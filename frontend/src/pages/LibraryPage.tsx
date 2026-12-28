@@ -16,6 +16,7 @@ import {
   IconBookOpen,
   IconBookshelf,
   IconCheck,
+  IconHeadphones,
   IconLogOut,
   IconSearch,
   IconUpload,
@@ -36,6 +37,7 @@ import '../App.css'
 import './LibraryPage.css'
 
 const COMPLETION_THRESHOLD_PERCENT = 98
+const PODCAST_COMPLETION_THRESHOLD_PERCENT = 100
 
 type LibraryState =
   | { status: 'loading' }
@@ -79,39 +81,53 @@ function BookCard({ book, progress }: BookCardProps) {
   const hasProgress = Boolean(progress?.has_progress)
   const pct = hasProgress ? Math.round(progress!.progress_percent) : 0
   const isCompleted = hasProgress && progress!.progress_percent >= COMPLETION_THRESHOLD_PERCENT
+  const isPodcastReady =
+    hasProgress && progress!.progress_percent >= PODCAST_COMPLETION_THRESHOLD_PERCENT
 
   return (
-    <Link to={`/reader/${book.id}`} className="book-card-link">
-      <BookCover
-        title={book.title}
-        author={book.author}
-        coverUrl={coverUrl}
-        seed={book.id}
-      />
-      <div className="book-info">
-        <h3 className="book-title" title={book.title}>
-          {book.title}
-        </h3>
-        <p className="book-author" title={book.author ?? 'Unknown author'}>
-          {book.author?.trim() || 'Unknown author'}
-        </p>
-        {hasProgress && (
-          <div className="book-progress-row">
-            <div className="archival-progress-track" aria-hidden="true">
-              <div
-                className="archival-progress-fill"
-                style={{ width: `${Math.min(100, Math.max(0, progress!.progress_percent))}%` }}
-              />
+    <div className="book-card-wrap">
+      <Link to={`/reader/${book.id}`} className="book-card-link">
+        <BookCover
+          title={book.title}
+          author={book.author}
+          coverUrl={coverUrl}
+          seed={book.id}
+        />
+        <div className="book-info">
+          <h3 className="book-title" title={book.title}>
+            {book.title}
+          </h3>
+          <p className="book-author" title={book.author ?? 'Unknown author'}>
+            {book.author?.trim() || 'Unknown author'}
+          </p>
+          {hasProgress && (
+            <div className="book-progress-row">
+              <div className="archival-progress-track" aria-hidden="true">
+                <div
+                  className="archival-progress-fill"
+                  style={{ width: `${Math.min(100, Math.max(0, progress!.progress_percent))}%` }}
+                />
+              </div>
+              <span
+                className={`archival-progress-value ${isCompleted ? 'book-progress-complete' : ''}`}
+              >
+                {isCompleted ? 'Done' : `${pct}%`}
+              </span>
             </div>
-            <span
-              className={`archival-progress-value ${isCompleted ? 'book-progress-complete' : ''}`}
-            >
-              {isCompleted ? 'Done' : `${pct}%`}
-            </span>
-          </div>
-        )}
-      </div>
-    </Link>
+          )}
+        </div>
+      </Link>
+      {isPodcastReady && (
+        <Link
+          to={`/podcast/${book.id}`}
+          className="book-podcast-link"
+          aria-label={`Open Podcast Studio for ${book.title}`}
+        >
+          <IconHeadphones size={13} />
+          <span>Podcast Studio</span>
+        </Link>
+      )}
+    </div>
   )
 }
 

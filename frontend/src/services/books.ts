@@ -1,7 +1,7 @@
 import { supabase } from '../lib/supabase'
 import { getApiBaseUrl } from './health'
 
-async function authenticatedFetch(
+export async function authenticatedFetch(
   input: string,
   init: RequestInit = {},
 ): Promise<Response> {

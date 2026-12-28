@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import {
   clearChatHistory,
   FALLBACK_SUPPORTED_LANGUAGES,
@@ -20,7 +21,7 @@ import {
   type SupportedLanguage,
 } from '../services/books'
 import { getLanguageBadge } from '../lib/languages'
-import { IconBookmark, IconBookOpen, IconX } from './Icons'
+import { IconBookmark, IconBookOpen, IconHeadphones, IconX } from './Icons'
 import { LanguageSelector } from './LanguageSelector'
 import { RecapAudioPlayer } from './RecapAudioPlayer'
 import './BookChatDrawer.css'
@@ -56,6 +57,7 @@ interface BookChatDrawerProps {
   bookLanguage?: string | null
   currentCfi: string | null
   isCompleted: boolean
+  progressPercent?: number
   isReadyToRead: boolean
   pendingPassage?: PassageContext | null
   onClearPendingPassage?: () => void
@@ -158,6 +160,7 @@ export function BookChatDrawer({
   bookLanguage: initialBookLanguage,
   currentCfi,
   isCompleted,
+  progressPercent = 0,
   isReadyToRead,
   pendingPassage = null,
   onClearPendingPassage,
@@ -949,6 +952,12 @@ export function BookChatDrawer({
           <p className="companion-lock-note">
             Full-book recap unlocks after you finish this book.
           </p>
+        )}
+        {progressPercent >= 100 && (
+          <Link to={`/podcast/${bookId}`} className="companion-podcast-link">
+            <IconHeadphones size={14} />
+            <span>Open Podcast Studio</span>
+          </Link>
         )}
       </div>
 

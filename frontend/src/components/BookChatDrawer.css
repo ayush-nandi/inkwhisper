@@ -604,6 +604,30 @@
   cursor: not-allowed;
 }
 
+.companion-podcast-link {
+  margin-top: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--r-accent, var(--accent));
+  background: var(--r-accent-soft, var(--accent-soft));
+  color: var(--r-accent, var(--accent));
+  font-size: 0.82rem;
+  font-weight: 500;
+  text-decoration: none;
+  transition: background-color var(--t-fast) var(--ease);
+}
+
+.companion-podcast-link:hover {
+  text-decoration: none;
+  filter: brightness(0.96);
+}
+
 /* Composer */
 .chat-composer {
   border-top: 1px solid var(--r-border, var(--rule));

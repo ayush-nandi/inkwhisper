@@ -1421,22 +1421,37 @@ export function ReaderPage() {
         })
 
         // If the user already started turning pages, compute exact progress for their position.
+        // Preserve 100% when the reader is already at the end of the book so locations.generate
+        // finishing later never downgrades 100% back to 99.x%.
         if (userNavigatedRef.current) {
           if (currentCfiRef.current) {
-            const accuratePercent = clampPercent(
-              epubBook.locations.percentageFromCfi(currentCfiRef.current) * 100,
-            )
+            const accuratePercent = latestObservedAtEnd
+              ? 100
+              : clampPercent(
+                  epubBook.locations.percentageFromCfi(currentCfiRef.current) * 100,
+                )
             currentPercentRef.current = accuratePercent
             setProgressPercent(accuratePercent)
+            if (latestObservedAtEnd) {
+              setIsBookAtEnd(true)
+              scheduleSave({
+                cfi: currentCfiRef.current,
+                chapter_href: currentChapterRef.current,
+                progress_percent: 100,
+              })
+            }
           }
           return
         }
 
         // Re-verify pre-locations match now that exact percentage locations exist.
         if (restored && currentCfiRef.current) {
-          const accuratePercent = clampPercent(
-            epubBook.locations.percentageFromCfi(currentCfiRef.current) * 100,
-          )
+          const isAtBookEnd = latestObservedAtEnd || initialProgressPercent >= 100
+          const accuratePercent = isAtBookEnd
+            ? 100
+            : clampPercent(
+                epubBook.locations.percentageFromCfi(currentCfiRef.current) * 100,
+              )
           const stillNear = isCfiNearTarget(currentCfiRef.current, initialCfi, {
             actualPercent: accuratePercent,
             targetPercent: initialProgressPercent,
@@ -1445,6 +1460,9 @@ export function ReaderPage() {
           if (stillNear) {
             currentPercentRef.current = accuratePercent
             setProgressPercent(accuratePercent)
+            if (isAtBookEnd) {
+              setIsBookAtEnd(true)
+            }
             return
           }
           console.debug('[InkWhisper:progress] restore:drift_after_locations', {
@@ -2977,6 +2995,7 @@ export function ReaderPage() {
             bookLanguage={bookLanguageOverride || book.language || book.detected_language || 'en-IN'}
             currentCfi={currentCfi}
             isCompleted={isBookCompleted}
+            progressPercent={progressPercent}
             isReadyToRead={isReadyToRead}
             pendingPassage={pendingPassage}
             onClearPendingPassage={() => setPendingPassage(null)}
