@@ -25,8 +25,9 @@ logger = logging.getLogger(__name__)
 
 RETRIEVAL_MODE_LEXICAL = "lexical"
 
-_WORD_RE = re.compile(r"[a-z0-9']+")
-_SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
+# Match Latin/numeric words plus full Indic Unicode blocks (including combining vowel signs/matras).
+_WORD_RE = re.compile(r"[a-z0-9'\u0900-\u0d7f]+")
+_SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?।॥])\s+")
 
 _STOPWORDS = frozenset(
     {

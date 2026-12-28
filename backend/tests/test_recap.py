@@ -184,7 +184,7 @@ def recap_env(tmp_path: Path):
     captured: list[dict] = []
 
     class FakeSarvamClient:
-        def generate_recap(self, *, text: str, title: str, author: str | None = None):
+        def generate_recap(self, *, text: str, title: str, author: str | None = None, **_kwargs: object):
             captured.append({"text": text, "title": title, "author": author})
             return RecapGenerationResult(
                 recap="Mira boarded the train and spotted the amber lantern clue.",
@@ -402,7 +402,7 @@ def test_recap_propagates_sarvam_api_failure(recap_env) -> None:
     )
 
     class FailingSarvamClient:
-        def generate_recap(self, *, text: str, title: str, author: str | None = None):
+        def generate_recap(self, *, text: str, title: str, author: str | None = None, **_kwargs: object):
             raise SarvamServiceError(
                 "Recap generation timed out while contacting Sarvam AI.",
                 status_code=504,

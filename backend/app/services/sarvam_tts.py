@@ -12,10 +12,16 @@ import httpx
 from fastapi import Depends
 
 from app.core.config import Settings, get_settings
+from app.core.languages import (
+    get_language_spec,
+    resolve_tts_speaker,
+    validate_tts_speaker_for_language,
+)
 
 logger = logging.getLogger(__name__)
 
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|(?<=[.!?][\"'”’)\]])\s+")
+# Support both Latin sentence terminators and Indic danda / double-danda.
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।॥])\s+|(?<=[.!?।॥][\"'”’)\]])\s+")
 _SUPPORTED_FORMAT = "wav"
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
 _MAX_RETRY_AFTER_SECONDS = 5.0
@@ -47,6 +53,8 @@ class TtsSynthesisResult:
     audio_bytes: bytes
     content_type: str
     chunk_count: int
+    language_code: str = "en-IN"
+    speaker: str | None = None
 
 
 def _split_oversized_unit(unit: str, max_chars: int) -> list[str]:
@@ -236,6 +244,7 @@ class SarvamTtsClient:
         self._api_url = settings.sarvam_tts_api_url.strip()
         self._model = settings.sarvam_tts_model.strip()
         self._speaker = settings.sarvam_tts_speaker.strip()
+        self._speaker_overrides = dict(settings.sarvam_tts_speaker_overrides)
         self._language_code = settings.sarvam_tts_language_code.strip()
         self._output_format = settings.sarvam_tts_output_format.strip().lower()
         self._timeout = settings.sarvam_tts_timeout_seconds
@@ -245,7 +254,35 @@ class SarvamTtsClient:
         self._max_chunks = settings.sarvam_tts_max_chunks
         self._max_concurrency = settings.sarvam_tts_max_concurrency
 
-    def _synthesize_chunk(self, text: str, *, chunk_index: int, total_chunks: int) -> bytes:
+    def resolve_voice(self, language_code: str | None = None) -> tuple[str, str]:
+        """Resolve `(effective_language_code, verified_speaker)` safely."""
+        if not language_code:
+            spec = get_language_spec(self._language_code)
+            speaker = resolve_tts_speaker(
+                spec.code,
+                english_default_speaker=self._speaker,
+                overrides=self._speaker_overrides,
+                model=self._model,
+            )
+            return spec.code, speaker
+        spec = get_language_spec(language_code)
+        speaker = resolve_tts_speaker(
+            spec.code,
+            english_default_speaker=self._speaker,
+            overrides=self._speaker_overrides,
+            model=self._model,
+        )
+        return spec.code, speaker
+
+    def _synthesize_chunk(
+        self,
+        text: str,
+        *,
+        chunk_index: int,
+        total_chunks: int,
+        language_code: str,
+        speaker: str | None,
+    ) -> bytes:
         if not self._api_key:
             raise SarvamTtsError(
                 "Sarvam AI is not configured. Set SARVAM_API_KEY in backend/.env.",
@@ -257,13 +294,14 @@ class SarvamTtsClient:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        payload = {
+        payload: dict[str, str] = {
             "text": text,
-            "language_code": self._language_code,
+            "language_code": language_code,
             "model": self._model,
-            "speaker": self._speaker,
             "output_audio_codec": self._output_format,
         }
+        if speaker:
+            payload["speaker"] = speaker
 
         response: httpx.Response | None = None
         elapsed_ms = 0
@@ -431,8 +469,8 @@ class SarvamTtsClient:
             "language=%s, chunk=%d/%d, char_count=%d, audio_bytes=%d, elapsed_ms=%d)",
             response.status_code,
             self._model,
-            self._speaker,
-            self._language_code,
+            speaker or "<default>",
+            language_code,
             chunk_index,
             total_chunks,
             len(text),
@@ -441,7 +479,13 @@ class SarvamTtsClient:
         )
         return audio_bytes
 
-    def synthesize_text(self, text: str) -> TtsSynthesisResult:
+    def synthesize_text(
+        self,
+        text: str,
+        *,
+        language_code: str | None = None,
+        speaker: str | None = None,
+    ) -> TtsSynthesisResult:
         """Synthesize text into playable WAV audio, chunking safely if needed."""
         started_at = time.perf_counter()
         if self._output_format != _SUPPORTED_FORMAT:
@@ -449,6 +493,19 @@ class SarvamTtsClient:
                 f"Unsupported TTS output format '{self._output_format}'. Only 'wav' is supported.",
                 status_code=500,
             )
+
+        try:
+            effective_lang, resolved_speaker = self.resolve_voice(language_code)
+            if isinstance(speaker, str) and speaker.strip():
+                effective_speaker = validate_tts_speaker_for_language(
+                    speaker,
+                    effective_lang,
+                    model=self._model,
+                )
+            else:
+                effective_speaker = resolved_speaker
+        except ValueError as exc:
+            raise SarvamTtsError(str(exc), status_code=422) from exc
 
         chunks = split_text_for_tts(text, self._max_chars_per_chunk)
         if not chunks:
@@ -472,6 +529,8 @@ class SarvamTtsClient:
                     chunk,
                     chunk_index=index,
                     total_chunks=total_chunks,
+                    language_code=effective_lang,
+                    speaker=effective_speaker,
                 )
                 for index, chunk in enumerate(chunks, start=1)
             ]
@@ -484,6 +543,8 @@ class SarvamTtsClient:
                         chunk,
                         chunk_index=idx + 1,
                         total_chunks=total_chunks,
+                        language_code=effective_lang,
+                        speaker=effective_speaker,
                     ): idx
                     for idx, chunk in enumerate(chunks)
                 }
@@ -499,8 +560,10 @@ class SarvamTtsClient:
 
         combined_audio = combine_wav_audio(wav_chunks)
         logger.info(
-            "Sarvam TTS synthesis complete (model=%s, chunk_count=%d, audio_bytes=%d, total_ms=%d)",
+            "Sarvam TTS synthesis complete (model=%s, language=%s, speaker=%s, chunk_count=%d, audio_bytes=%d, total_ms=%d)",
             self._model,
+            effective_lang,
+            effective_speaker or "<default>",
             total_chunks,
             len(combined_audio),
             int(round((time.perf_counter() - started_at) * 1000)),
@@ -509,6 +572,8 @@ class SarvamTtsClient:
             audio_bytes=combined_audio,
             content_type="audio/wav",
             chunk_count=total_chunks,
+            language_code=effective_lang,
+            speaker=effective_speaker,
         )
 
 

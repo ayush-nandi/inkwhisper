@@ -482,6 +482,7 @@
 
 /* Reading stage */
 .reader-stage {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -490,6 +491,71 @@
   min-height: 0;
   background: var(--r-bg);
   padding: 0 clamp(4px, 1.5vw, 18px);
+}
+
+/* Contextual Ask InkWhisper selection bar */
+.selection-fab {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 32;
+  display: inline-flex;
+  align-items: center;
+  background: var(--r-ink);
+  color: var(--r-bg);
+  border: 1px solid var(--r-border-strong);
+  border-radius: 999px;
+  box-shadow: var(--shadow);
+  padding: 3px 4px 3px 6px;
+  gap: 2px;
+  max-width: calc(100% - 24px);
+}
+
+.selection-fab-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-sans);
+  font-size: 0.84rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: opacity var(--t-fast) var(--ease);
+}
+
+.selection-fab-btn:hover {
+  opacity: 0.88;
+}
+
+.selection-fab-btn svg {
+  color: var(--r-accent);
+}
+
+.selection-fab-close {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: opacity var(--t-fast) var(--ease);
+}
+
+.selection-fab-close:hover {
+  opacity: 1;
 }
 
 .reader-viewport-wrapper {

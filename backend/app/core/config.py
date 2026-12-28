@@ -6,6 +6,8 @@ from typing import Annotated, Literal
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from app.core.languages import parse_speaker_overrides
+
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
 
@@ -54,6 +56,7 @@ class Settings(BaseSettings):
     sarvam_tts_api_url: str = "https://api.sarvam.ai/text-to-speech"
     sarvam_tts_model: str = "bulbul:v4-flash"
     sarvam_tts_speaker: str = "shubh_en_audiobook"
+    sarvam_tts_speaker_overrides: Annotated[dict[str, str], NoDecode] = {}
     sarvam_tts_language_code: str = "en-IN"
     sarvam_tts_output_format: str = "wav"
     sarvam_tts_timeout_seconds: float = 45.0
@@ -156,6 +159,11 @@ class Settings(BaseSettings):
                 "sarvam_tts_max_chars_per_chunk must not exceed 2500 (Sarvam REST limit)"
             )
         return value
+
+    @field_validator("sarvam_tts_speaker_overrides", mode="before")
+    @classmethod
+    def parse_tts_speaker_overrides(cls, value: str | dict[str, str] | None) -> dict[str, str]:
+        return parse_speaker_overrides(value)
 
     @field_validator("cors_origins", mode="before")
     @classmethod

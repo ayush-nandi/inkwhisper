@@ -106,12 +106,12 @@ def tts_env(tmp_path: Path):
     sample_wav = make_wav_bytes(frame_count=160)
 
     class SpyLlmClient:
-        def generate_recap(self, *, text: str, title: str, author: str | None = None):
+        def generate_recap(self, *, text: str, title: str, author: str | None = None, **_kwargs: object):
             llm_calls.append(text)
             raise AssertionError("LLM must not be called when generating audio!")
 
     class FakeTtsClient:
-        def synthesize_text(self, text: str) -> TtsSynthesisResult:
+        def synthesize_text(self, text: str, **_kwargs: object) -> TtsSynthesisResult:
             tts_calls.append(text)
             return TtsSynthesisResult(
                 audio_bytes=sample_wav,

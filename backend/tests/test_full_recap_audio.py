@@ -157,7 +157,7 @@ def supabase_audio_env(monkeypatch: pytest.MonkeyPatch):
     sample_wav = make_wav_bytes(frame_count=200)
 
     class FakeTtsClient:
-        def synthesize_text(self, text: str) -> TtsSynthesisResult:
+        def synthesize_text(self, text: str, **_kwargs: object) -> TtsSynthesisResult:
             tts_calls.append(text)
             return TtsSynthesisResult(
                 audio_bytes=sample_wav,
@@ -348,7 +348,7 @@ def test_local_mode_caches_and_streams_full_recap_audio(tmp_path: Path) -> None:
     sample_wav = make_wav_bytes(frame_count=150)
 
     class FakeTtsClient:
-        def synthesize_text(self, text: str) -> TtsSynthesisResult:
+        def synthesize_text(self, text: str, **_kwargs: object) -> TtsSynthesisResult:
             tts_calls.append(text)
             return TtsSynthesisResult(
                 audio_bytes=sample_wav,
@@ -522,7 +522,7 @@ def test_full_recap_audio_single_flight_deduplicates_concurrent_requests(
     tts_calls: list[str] = []
 
     class SlowFakeTts:
-        def synthesize_text(self, text: str) -> TtsSynthesisResult:
+        def synthesize_text(self, text: str, **_kwargs: object) -> TtsSynthesisResult:
             tts_calls.append(text)
             time.sleep(0.08)
             return TtsSynthesisResult(
@@ -591,7 +591,7 @@ def test_full_recap_audio_rejects_stale_text_when_saved_recap_exists(
     tts_calls: list[str] = []
 
     class FakeSarvamClient:
-        def generate_full_book_recap(self, *, text: str, title: str, author: str | None = None):
+        def generate_full_book_recap(self, *, text: str, title: str, author: str | None = None, **_kwargs: object):
             return FullBookRecapResult(
                 overall_story="Canonical overview.",
                 major_events=["Event one."],
@@ -603,7 +603,7 @@ def test_full_recap_audio_rejects_stale_text_when_saved_recap_exists(
             )
 
     class FakeTtsClient:
-        def synthesize_text(self, text: str) -> TtsSynthesisResult:
+        def synthesize_text(self, text: str, **_kwargs: object) -> TtsSynthesisResult:
             tts_calls.append(text)
             return TtsSynthesisResult(
                 audio_bytes=make_wav_bytes(frame_count=100),

@@ -115,6 +115,7 @@ class ChatConversation(Base):
         unique=True,
         index=True,
     )
+    response_language: Mapped[str | None] = mapped_column(String(16), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -137,6 +138,10 @@ class ChatMessage(Base):
             "role IN ('user', 'assistant')",
             name="ck_chat_messages_role_valid",
         ),
+        CheckConstraint(
+            "message_type IN ('chat', 'recap_partial', 'recap_full', 'passage_question')",
+            name="ck_chat_messages_type_valid",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -157,7 +162,15 @@ class ChatMessage(Base):
         index=True,
     )
     role: Mapped[str] = mapped_column(String(16), nullable=False)
+    message_type: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="chat",
+        server_default="chat",
+    )
+    language_code: Mapped[str | None] = mapped_column(String(16), nullable=True)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     sources_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     boundary_cfi: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     boundary_spine_index: Mapped[int | None] = mapped_column(Integer, nullable=True)

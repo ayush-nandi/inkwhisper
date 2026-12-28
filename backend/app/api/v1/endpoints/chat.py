@@ -9,7 +9,11 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.api.v1.endpoints.books import _get_book_or_404
+from app.api.v1.endpoints.books import (
+    _effective_book_language,
+    _get_book_or_404,
+    _resolve_response_language,
+)
 from app.core.auth import AuthenticatedUser, require_auth_when_enabled
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
@@ -21,6 +25,8 @@ from app.schemas.chat import (
     ChatClearResponse,
     ChatHistoryResponse,
     ChatMessageResponse,
+    ChatPreferencesResponse,
+    ChatPreferencesUpdate,
     ChatRequest,
     ChatResponse,
     ChatSourceReference,
@@ -61,12 +67,30 @@ def _deserialize_sources(raw: str | None) -> list[ChatSourceReference]:
     return []
 
 
+def _deserialize_metadata(raw: str | None) -> dict[str, object] | None:
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except (ValueError, TypeError):
+        return None
+    return None
+
+
 def _to_message_response(msg: ChatMessage) -> ChatMessageResponse:
     role = "assistant" if msg.role == "assistant" else "user"
+    msg_type = msg.message_type or "chat"
+    if msg_type not in ("chat", "recap_partial", "recap_full", "passage_question"):
+        msg_type = "chat"
     return ChatMessageResponse(
         id=msg.id,
         role=role,
+        message_type=msg_type,  # type: ignore[arg-type]
+        language_code=msg.language_code,
         content=msg.content,
+        metadata=_deserialize_metadata(msg.metadata_json),
         sources=_deserialize_sources(msg.sources_json),
         boundary_chapter_href=None,
         boundary_progress_percent=msg.boundary_progress_percent,
@@ -123,12 +147,19 @@ def _format_passage_label(passage: RetrievedPassage) -> str:
     return f"Source section ({passage.chapter_href})"
 
 
-def _get_or_create_conversation(db: Session, book_id: UUID) -> ChatConversation:
+def _get_or_create_conversation(
+    db: Session,
+    book_id: UUID,
+    default_language: str | None = None,
+) -> ChatConversation:
     conversation = db.scalar(
         select(ChatConversation).where(ChatConversation.book_id == book_id)
     )
     if conversation is None:
-        conversation = ChatConversation(book_id=book_id)
+        conversation = ChatConversation(
+            book_id=book_id,
+            response_language=default_language,
+        )
         db.add(conversation)
         db.flush()
     return conversation
@@ -215,17 +246,59 @@ def get_chat_history(
         ).all()
         messages = [_to_message_response(row) for row in rows]
 
+    book_language = _effective_book_language(book)
+    response_language = _resolve_response_language(db, book, None)
+
     return ChatHistoryResponse(
         book_id=book_id,
         conversation_id=conversation.id if conversation is not None else None,
         messages=messages,
         is_completed=is_completed,
         has_progress=has_progress,
+        book_language=book_language,
+        response_language=response_language,
         retrieval_mode=(
             index_row.retrieval_mode if index_row is not None else RETRIEVAL_MODE_LEXICAL
         ),
         index_status=index_row.status if index_row is not None else "pending",
         chunk_count=index_row.chunk_count if index_row is not None else 0,
+    )
+
+
+@router.patch("/{book_id}/chat/preferences", response_model=ChatPreferencesResponse)
+def update_chat_preferences(
+    book_id: UUID,
+    payload: ChatPreferencesUpdate,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
+    db: Session = Depends(get_db),
+) -> ChatPreferencesResponse:
+    """Persist the preferred response language for a book's companion conversation."""
+    book = _get_book_or_404(db, book_id, current_user)
+    book_language = _effective_book_language(book)
+
+    try:
+        conversation = _get_or_create_conversation(
+            db,
+            book_id,
+            default_language=payload.response_language,
+        )
+        conversation.response_language = payload.response_language
+        conversation.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(conversation)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Failed to update chat preferences")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save language preference.",
+        ) from exc
+
+    return ChatPreferencesResponse(
+        book_id=book_id,
+        conversation_id=conversation.id,
+        book_language=book_language,
+        response_language=payload.response_language,
     )
 
 
@@ -350,10 +423,14 @@ def chat_with_book(
             ) from exc
 
     # 6. Retrieve strictly bounded passages (boundary applied BEFORE ranking).
+    retrieval_query = payload.question
+    if payload.passage is not None:
+        retrieval_query = f"{payload.question} {payload.passage.text[:500]}"
+
     passages = retrieve_spoiler_safe_passages(
         db,
         book_id=book_id,
-        question=payload.question,
+        question=retrieval_query,
         boundary=boundary,
         is_completed=is_completed,
         max_passages=settings.chat_max_passages,
@@ -361,6 +438,9 @@ def chat_with_book(
     )
 
     # 7. Load safe recent conversation context (filtering out later-position messages).
+    book_language = _effective_book_language(book)
+    response_language = _resolve_response_language(db, book, payload.language_code)
+
     conversation = db.scalar(
         select(ChatConversation).where(ChatConversation.book_id == book_id)
     )
@@ -396,6 +476,10 @@ def chat_with_book(
             ],
             history=safe_history,
             is_completed=is_completed,
+            response_language=response_language,
+            book_language=book_language,
+            selected_passage=payload.passage.text if payload.passage else None,
+            passage_action=payload.passage.action if payload.passage else None,
         )
     except SarvamServiceError as exc:
         logger.warning(
@@ -427,15 +511,39 @@ def chat_with_book(
         boundary.chapter_href if boundary is not None else progress.chapter_href
     )
 
+    message_type = "passage_question" if payload.passage is not None else "chat"
+    user_metadata_json: str | None = None
+    if payload.passage is not None:
+        user_metadata_json = json.dumps(
+            {
+                "passage": {
+                    "text": payload.passage.text,
+                    "action": payload.passage.action,
+                    "chapter_href": payload.passage.chapter_href or boundary_chapter,
+                    "cfi": payload.passage.cfi or progress.cfi,
+                }
+            },
+            ensure_ascii=False,
+        )
+
     try:
         if conversation is None:
-            conversation = _get_or_create_conversation(db, book_id)
+            conversation = _get_or_create_conversation(
+                db,
+                book_id,
+                default_language=response_language,
+            )
+        elif not conversation.response_language:
+            conversation.response_language = response_language
         now = datetime.now(timezone.utc)
         user_msg = ChatMessage(
             conversation_id=conversation.id,
             book_id=book_id,
             role="user",
+            message_type=message_type,
+            language_code=response_language,
             content=payload.question,
+            metadata_json=user_metadata_json,
             sources_json=None,
             boundary_cfi=progress.cfi,
             boundary_spine_index=boundary_spine,
@@ -448,7 +556,10 @@ def chat_with_book(
             conversation_id=conversation.id,
             book_id=book_id,
             role="assistant",
+            message_type=message_type,
+            language_code=response_language,
             content=answer,
+            metadata_json=None,
             sources_json=sources_json,
             boundary_cfi=progress.cfi,
             boundary_spine_index=boundary_spine,
@@ -475,10 +586,12 @@ def chat_with_book(
         index_row.retrieval_mode if index_row is not None else RETRIEVAL_MODE_LEXICAL
     )
     logger.info(
-        "Book chat complete (book_id=%s, completed=%s, retrieval_mode=%s, "
+        "Book chat complete (book_id=%s, completed=%s, type=%s, lang=%s, retrieval_mode=%s, "
         "passages_used=%d, history_used=%d, llm_ms=%d, total_ms=%d)",
         book_id,
         is_completed,
+        message_type,
+        response_language,
         retrieval_mode,
         len(passages),
         len(safe_history),
@@ -502,6 +615,7 @@ def chat_with_book(
         boundary_cfi=progress.cfi,
         boundary_chapter_href=boundary_chapter,
         boundary_progress_percent=progress.progress_percent,
+        response_language=response_language,
         retrieval_mode=retrieval_mode,
         passages_used=len(passages),
         history_messages_used=len(safe_history),

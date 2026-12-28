@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 import time
@@ -8,7 +9,7 @@ from pathlib import PurePosixPath
 from threading import Lock
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -16,15 +17,22 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import AuthenticatedUser, get_current_user, require_auth_when_enabled
 from app.core.config import Settings, get_settings
+from app.core.languages import (
+    DEFAULT_LANGUAGE_CODE,
+    normalize_language_code,
+    resolve_tts_speaker,
+)
 from app.db.session import get_db
 from app.models.book import Book
+from app.models.chat import ChatConversation, ChatMessage
 from app.models.reading_progress import ReadingProgress
-from app.schemas.book import BookResponse
+from app.schemas.book import BookLanguageUpdate, BookResponse
 from app.schemas.reading_progress import ReadingProgressResponse, ReadingProgressUpdate
 from app.schemas.recap import (
     FullBookRecapAudioResponse,
     FullBookRecapResponse,
     RecapAudioRequest,
+    RecapRequest,
     RecapResponse,
 )
 from app.services.epub import (
@@ -36,6 +44,7 @@ from app.services.epub_text import (
     CfiResolutionError,
     extract_full_book_text,
     extract_text_up_to_cfi,
+    resolve_reading_boundary,
 )
 from app.services.retrieval import ensure_book_indexed
 from app.services.sarvam import (
@@ -175,7 +184,135 @@ def _write_cached_full_book_recap(
         return False
 
 
-def _full_book_cache_identity(book: Book, settings: Settings) -> tuple[str, str]:
+def _effective_book_language(book: Book) -> str:
+    return (
+        normalize_language_code(book.language)
+        or normalize_language_code(book.detected_language)
+        or DEFAULT_LANGUAGE_CODE
+    )
+
+
+def _get_or_create_book_conversation(db: Session, book: Book) -> ChatConversation:
+    conversation = db.scalar(
+        select(ChatConversation).where(ChatConversation.book_id == book.id)
+    )
+    if conversation is None:
+        conversation = ChatConversation(
+            book_id=book.id,
+            response_language=_effective_book_language(book),
+        )
+        db.add(conversation)
+        db.flush()
+    return conversation
+
+
+def _resolve_response_language(
+    db: Session,
+    book: Book,
+    requested_language: str | None,
+) -> str:
+    if requested_language:
+        normalized = normalize_language_code(requested_language)
+        if normalized:
+            return normalized
+    conversation = db.scalar(
+        select(ChatConversation).where(ChatConversation.book_id == book.id)
+    )
+    if conversation is not None and conversation.response_language:
+        normalized = normalize_language_code(conversation.response_language)
+        if normalized:
+            return normalized
+    return _effective_book_language(book)
+
+
+def _persist_recap_message(
+    db: Session,
+    *,
+    book: Book,
+    message_type: str,
+    content: str,
+    language_code: str,
+    metadata: dict[str, object],
+    boundary_cfi: str | None,
+    boundary_spine_index: int | None,
+    boundary_char_offset: int | None,
+    boundary_progress_percent: float | None,
+    boundary_is_completed: bool,
+) -> uuid.UUID | None:
+    """Persist a generated recap card inside the book's unified conversation."""
+    try:
+        conversation = _get_or_create_book_conversation(db, book)
+        now = datetime.now(timezone.utc)
+        msg = ChatMessage(
+            conversation_id=conversation.id,
+            book_id=book.id,
+            role="assistant",
+            message_type=message_type,
+            language_code=language_code,
+            content=content,
+            metadata_json=json.dumps(metadata, ensure_ascii=False),
+            sources_json=None,
+            boundary_cfi=boundary_cfi,
+            boundary_spine_index=boundary_spine_index,
+            boundary_char_offset=boundary_char_offset,
+            boundary_progress_percent=boundary_progress_percent,
+            boundary_is_completed=boundary_is_completed,
+            created_at=now,
+        )
+        db.add(msg)
+        conversation.updated_at = now
+        db.commit()
+        db.refresh(msg)
+        return msg.id
+    except SQLAlchemyError:
+        db.rollback()
+        logger.warning(
+            "Failed to persist recap card in conversation (book_id=%s, type=%s)",
+            book.id,
+            message_type,
+        )
+        return None
+
+
+def _attach_audio_to_recap_message(
+    db: Session,
+    *,
+    book_id: UUID,
+    message_id: UUID | None,
+    audio_metadata: dict[str, object],
+) -> None:
+    """Merge persisted audio reference metadata onto an existing recap message."""
+    if message_id is None:
+        return
+    try:
+        msg = db.get(ChatMessage, message_id)
+        if msg is None or msg.book_id != book_id:
+            return
+        existing: dict[str, object] = {}
+        if msg.metadata_json:
+            try:
+                loaded = json.loads(msg.metadata_json)
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except ValueError:
+                existing = {}
+        existing["audio"] = audio_metadata
+        msg.metadata_json = json.dumps(existing, ensure_ascii=False)
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        logger.warning(
+            "Failed to attach audio metadata to recap message (book_id=%s, message_id=%s)",
+            book_id,
+            message_id,
+        )
+
+
+def _full_book_cache_identity(
+    book: Book,
+    settings: Settings,
+    language_code: str = DEFAULT_LANGUAGE_CODE,
+) -> tuple[str, str]:
     cache_hash = compute_full_book_recap_cache_hash(
         book_id=book.id,
         book_updated_at=book.updated_at.isoformat(),
@@ -185,6 +322,7 @@ def _full_book_cache_identity(book: Book, settings: Settings) -> tuple[str, str]
         chunk_max_tokens=settings.sarvam_chunk_max_tokens,
         chunk_char_limit=settings.recap_chunk_char_limit,
         prompt_version=settings.full_book_recap_prompt_version,
+        language_code=language_code,
     )
     return cache_hash, build_full_recap_text_object_key(book.id, cache_hash)
 
@@ -294,6 +432,9 @@ async def upload_book(
         original_filename=original_filename,
         stored_file_path=stored.stored_file_path,
         cover_path=stored.cover_path,
+        detected_language=metadata.detected_language,
+        language=metadata.detected_language,
+        language_detection_source=metadata.language_detection_source,
     )
 
     try:
@@ -348,6 +489,32 @@ def get_book(
 ) -> BookResponse:
     """Retrieve metadata for a single book owned by the current user."""
     book = _get_book_or_404(db, book_id, current_user)
+    return _build_book_response(book, settings, storage)
+
+
+@router.patch("/{book_id}/language", response_model=BookResponse)
+def update_book_language(
+    book_id: UUID,
+    payload: BookLanguageUpdate,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
+) -> BookResponse:
+    """Update the user-editable original language metadata for a book."""
+    book = _get_book_or_404(db, book_id, current_user)
+    book.language = payload.language
+    book.language_detection_source = "user"
+    try:
+        db.commit()
+        db.refresh(book)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Failed to update book language")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update book language.",
+        ) from exc
     return _build_book_response(book, settings, storage)
 
 
@@ -475,6 +642,7 @@ def upsert_reading_progress(
 @router.post("/{book_id}/recap", response_model=RecapResponse)
 def create_book_recap(
     book_id: UUID,
+    payload: RecapRequest | None = Body(default=None),
     current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -516,14 +684,52 @@ def create_book_recap(
             detail="No readable story text found before your saved reading position.",
         )
 
+    response_language = _resolve_response_language(
+        db,
+        book,
+        payload.language_code if payload else None,
+    )
+
     try:
         result = sarvam_client.generate_recap(
             text=extracted.text,
             title=book.title,
             author=book.author,
+            response_language=response_language,
         )
     except SarvamServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    generated_at = datetime.now(timezone.utc)
+    boundary_spine: int | None = None
+    boundary_char: int | None = None
+    try:
+        boundary = resolve_reading_boundary(epub_bytes, progress.cfi)
+        boundary_spine = boundary.spine_index
+        boundary_char = boundary.char_offset
+    except CfiResolutionError:
+        pass
+
+    message_id = _persist_recap_message(
+        db,
+        book=book,
+        message_type="recap_partial",
+        content=result.recap,
+        language_code=response_language,
+        metadata={
+            "cfi": extracted.cfi,
+            "chapter_href": extracted.chapter_href,
+            "progress_percent": progress.progress_percent,
+            "chunk_count": result.chunk_count,
+            "characters_processed": extracted.characters_extracted,
+            "generated_at": generated_at.isoformat(),
+        },
+        boundary_cfi=extracted.cfi,
+        boundary_spine_index=boundary_spine,
+        boundary_char_offset=boundary_char,
+        boundary_progress_percent=progress.progress_percent,
+        boundary_is_completed=False,
+    )
 
     return RecapResponse(
         book_id=book.id,
@@ -534,7 +740,9 @@ def create_book_recap(
         progress_percent=progress.progress_percent,
         chunk_count=result.chunk_count,
         characters_processed=extracted.characters_extracted,
-        generated_at=datetime.now(timezone.utc),
+        language_code=response_language,
+        message_id=message_id,
+        generated_at=generated_at,
     )
 
 
@@ -544,6 +752,8 @@ def create_recap_audio(
     payload: RecapAudioRequest,
     current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
     tts_client: SarvamTtsClient = Depends(get_sarvam_tts_client),
 ) -> Response:
     """Convert an existing recap into WAV audio via Sarvam TTS without calling the LLM."""
@@ -563,24 +773,80 @@ def create_recap_audio(
             detail="Reading position has changed since this recap was generated. Generate a fresh recap first.",
         )
 
+    effective_language = _resolve_response_language(db, book, payload.language_code)
     try:
-        result = tts_client.synthesize_text(payload.text)
+        resolved_speaker = resolve_tts_speaker(
+            effective_language,
+            english_default_speaker=settings.sarvam_tts_speaker,
+            overrides=settings.sarvam_tts_speaker_overrides,
+            model=settings.sarvam_tts_model,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    try:
+        result = tts_client.synthesize_text(
+            payload.text,
+            language_code=effective_language,
+            speaker=resolved_speaker,
+        )
     except SarvamTtsError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    cache_hash = compute_recap_audio_cache_hash(
+        text=payload.text,
+        model=settings.sarvam_tts_model,
+        speaker=result.speaker,
+        language_code=result.language_code,
+        output_format=settings.sarvam_tts_output_format,
+    )
+    if payload.message_id is not None:
+        # Best-effort persist WAV so partial recap cards retain playable audio metadata.
+        object_key = build_full_recap_audio_object_key(book_id, cache_hash)
+        try:
+            storage.put_object(object_key, result.audio_bytes, result.content_type, upsert=True)
+            _attach_audio_to_recap_message(
+                db,
+                book_id=book_id,
+                message_id=payload.message_id,
+                audio_metadata={
+                    "language_code": result.language_code,
+                    "speaker": result.speaker,
+                    "cache_hash": cache_hash,
+                    "content_type": result.content_type,
+                    "size_bytes": len(result.audio_bytes),
+                },
+            )
+        except StorageError:
+            logger.warning(
+                "Could not persist partial recap audio object (book_id=%s, message_id=%s)",
+                book_id,
+                payload.message_id,
+            )
+
+    headers = {
+        "Content-Disposition": 'inline; filename="recap.wav"',
+        "Cache-Control": "no-store",
+        "X-Audio-Language": result.language_code,
+        "X-Audio-Cache-Hash": cache_hash,
+    }
+    if result.speaker:
+        headers["X-Audio-Speaker"] = result.speaker
 
     return Response(
         content=result.audio_bytes,
         media_type=result.content_type,
-        headers={
-            "Content-Disposition": 'inline; filename="recap.wav"',
-            "Cache-Control": "no-store",
-        },
+        headers=headers,
     )
 
 
 @router.get("/{book_id}/recap/full", response_model=FullBookRecapResponse)
 def get_cached_full_book_recap(
     book_id: UUID,
+    language_code: str | None = Query(default=None),
     current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -588,16 +854,17 @@ def get_cached_full_book_recap(
 ) -> FullBookRecapResponse:
     """Return an existing cached full-book recap without invoking Sarvam AI."""
     book = _get_book_or_404(db, book_id, current_user)
+    effective_language = _resolve_response_language(db, book, language_code)
 
-    cache_hash, recap_object_key = _full_book_cache_identity(book, settings)
+    cache_hash, recap_object_key = _full_book_cache_identity(book, settings, effective_language)
     mem_cached = _get_memory_full_book_cache(cache_hash)
     if mem_cached is not None:
-        return mem_cached.model_copy(update={"cached": True})
+        return mem_cached.model_copy(update={"cached": True, "language_code": effective_language})
 
     persisted = _read_cached_full_book_recap(storage, recap_object_key)
     if persisted is not None:
         _store_memory_full_book_cache(cache_hash, persisted)
-        return persisted.model_copy(update={"cached": True})
+        return persisted.model_copy(update={"cached": True, "language_code": effective_language})
 
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
@@ -608,6 +875,7 @@ def get_cached_full_book_recap(
 @router.post("/{book_id}/recap/full", response_model=FullBookRecapResponse)
 def create_full_book_recap(
     book_id: UUID,
+    payload: RecapRequest | None = Body(default=None),
     current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -657,7 +925,40 @@ def create_full_book_recap(
             ),
         )
 
-    cache_hash, recap_object_key = _full_book_cache_identity(book, settings)
+    effective_language = _resolve_response_language(
+        db,
+        book,
+        payload.language_code if payload else None,
+    )
+    cache_hash, recap_object_key = _full_book_cache_identity(book, settings, effective_language)
+
+    def _persist_full_card(resp: FullBookRecapResponse) -> FullBookRecapResponse:
+        msg_id = _persist_recap_message(
+            db,
+            book=book,
+            message_type="recap_full",
+            content=resp.overall_story or resp.narration_text,
+            language_code=effective_language,
+            metadata={
+                "overall_story": resp.overall_story,
+                "major_events": resp.major_events,
+                "character_development": resp.character_development,
+                "themes": resp.themes,
+                "ending": resp.ending,
+                "narration_text": resp.narration_text,
+                "chapters_included": resp.chapters_included,
+                "chunk_count": resp.chunk_count,
+                "characters_processed": resp.characters_processed,
+                "cached": resp.cached,
+                "generated_at": resp.generated_at.isoformat(),
+            },
+            boundary_cfi=progress.cfi,
+            boundary_spine_index=None,
+            boundary_char_offset=None,
+            boundary_progress_percent=progress.progress_percent,
+            boundary_is_completed=True,
+        )
+        return resp.model_copy(update={"message_id": msg_id, "language_code": effective_language})
 
     # Fast path: in-memory cache hit.
     mem_cached = _get_memory_full_book_cache(cache_hash)
@@ -668,7 +969,7 @@ def create_full_book_recap(
             book_id,
             int(round((time.perf_counter() - request_started_at) * 1000)),
         )
-        return mem_cached.model_copy(update={"cached": True})
+        return _persist_full_card(mem_cached.model_copy(update={"cached": True}))
 
     # Persistent cache check (survives restarts and Vercel cold starts).
     cache_read_started_at = time.perf_counter()
@@ -685,7 +986,7 @@ def create_full_book_recap(
             cache_read_ms,
             int(round((time.perf_counter() - request_started_at) * 1000)),
         )
-        return persisted.model_copy(update={"cached": True})
+        return _persist_full_card(persisted.model_copy(update={"cached": True}))
 
     # Deduplicate concurrent generation requests in the same process.
     lock_wait_started_at = time.perf_counter()
@@ -702,7 +1003,7 @@ def create_full_book_recap(
                 lock_wait_ms,
                 int(round((time.perf_counter() - request_started_at) * 1000)),
             )
-            return mem_cached.model_copy(update={"cached": True})
+            return _persist_full_card(mem_cached.model_copy(update={"cached": True}))
 
         persisted = _read_cached_full_book_recap(storage, recap_object_key)
         if persisted is not None:
@@ -716,7 +1017,7 @@ def create_full_book_recap(
                 lock_wait_ms,
                 int(round((time.perf_counter() - request_started_at) * 1000)),
             )
-            return persisted.model_copy(update={"cached": True})
+            return _persist_full_card(persisted.model_copy(update={"cached": True}))
 
         storage_started_at = time.perf_counter()
         try:
@@ -779,6 +1080,7 @@ def create_full_book_recap(
                 text=extracted.text,
                 title=book.title,
                 author=book.author,
+                response_language=effective_language,
             )
         except SarvamServiceError as exc:
             logger.warning(
@@ -804,6 +1106,7 @@ def create_full_book_recap(
             chunk_count=result.chunk_count,
             characters_processed=extracted.characters_extracted,
             cached=False,
+            language_code=effective_language,
             generated_at=datetime.now(timezone.utc),
         )
 
@@ -812,6 +1115,7 @@ def create_full_book_recap(
         persisted_ok = _write_cached_full_book_recap(storage, recap_object_key, response)
         cache_write_ms = int(round((time.perf_counter() - cache_write_started_at) * 1000))
         _store_memory_full_book_cache(cache_hash, response)
+        response = _persist_full_card(response)
 
         logger.info(
             "Full-book recap request complete (req_id=%s, book_id=%s, cache_hit=False, persisted=%s, "
@@ -899,8 +1203,22 @@ def create_full_book_recap_audio(
             ),
         )
 
-    # If a saved full-book recap exists for this book/config, ensure audio matches it exactly.
-    recap_cache_hash, recap_object_key = _full_book_cache_identity(book, settings)
+    effective_language = _resolve_response_language(db, book, payload.language_code)
+    try:
+        resolved_speaker = resolve_tts_speaker(
+            effective_language,
+            english_default_speaker=settings.sarvam_tts_speaker,
+            overrides=settings.sarvam_tts_speaker_overrides,
+            model=settings.sarvam_tts_model,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    # If a saved full-book recap exists for this book/config/language, ensure audio matches it exactly.
+    recap_cache_hash, recap_object_key = _full_book_cache_identity(book, settings, effective_language)
     saved_recap = _get_memory_full_book_cache(recap_cache_hash)
     if saved_recap is None:
         saved_recap = _read_cached_full_book_recap(storage, recap_object_key)
@@ -922,8 +1240,8 @@ def create_full_book_recap_audio(
     cache_hash = compute_recap_audio_cache_hash(
         text=payload.text,
         model=settings.sarvam_tts_model,
-        speaker=settings.sarvam_tts_speaker,
-        language_code=settings.sarvam_tts_language_code,
+        speaker=resolved_speaker,
+        language_code=effective_language,
         output_format=settings.sarvam_tts_output_format,
     )
     object_key = build_full_recap_audio_object_key(book_id, cache_hash)
@@ -962,6 +1280,17 @@ def create_full_book_recap_audio(
             return True, url, ms
 
     def build_cached_audio_response(url: str | None, ms: int) -> FullBookRecapAudioResponse:
+        _attach_audio_to_recap_message(
+            db,
+            book_id=book_id,
+            message_id=payload.message_id,
+            audio_metadata={
+                "language_code": effective_language,
+                "speaker": resolved_speaker,
+                "cache_hash": cache_hash,
+                "content_type": "audio/wav",
+            },
+        )
         logger.info(
             "Full-book recap audio request complete (book_id=%s, bucket=%s, object_key=%s, "
             "cache_hit=True, has_signed_url=%s, sign_check_ms=%d, total_ms=%d)",
@@ -978,6 +1307,8 @@ def create_full_book_recap_audio(
                 book_id=book_id,
                 audio_url=url,
                 content_type="audio/wav",
+                language_code=effective_language,
+                speaker=resolved_speaker,
                 expires_in=expires_in,
                 expires_at=expires_at,
                 cached=True,
@@ -986,6 +1317,8 @@ def create_full_book_recap_audio(
             book_id=book_id,
             audio_url=local_stream_url,
             content_type="audio/wav",
+            language_code=effective_language,
+            speaker=resolved_speaker,
             expires_in=None,
             expires_at=None,
             cached=True,
@@ -1005,7 +1338,11 @@ def create_full_book_recap_audio(
         # 2. Cache miss: synthesize full-book recap audio with existing Sarvam TTS pipeline.
         tts_started_at = time.perf_counter()
         try:
-            result = tts_client.synthesize_text(payload.text)
+            result = tts_client.synthesize_text(
+                payload.text,
+                language_code=effective_language,
+                speaker=resolved_speaker,
+            )
         except SarvamTtsError as exc:
             logger.warning(
                 "Full-book recap audio TTS failed (book_id=%s, status=%d, tts_ms=%d, total_ms=%d)",
@@ -1069,12 +1406,27 @@ def create_full_book_recap_audio(
             int(round((time.perf_counter() - request_started_at) * 1000)),
         )
 
+        _attach_audio_to_recap_message(
+            db,
+            book_id=book_id,
+            message_id=payload.message_id,
+            audio_metadata={
+                "language_code": result.language_code,
+                "speaker": result.speaker,
+                "cache_hash": cache_hash,
+                "content_type": result.content_type,
+                "size_bytes": len(result.audio_bytes),
+            },
+        )
+
         if signed_url is not None:
             expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
             return FullBookRecapAudioResponse(
                 book_id=book_id,
                 audio_url=signed_url,
                 content_type=result.content_type,
+                language_code=result.language_code,
+                speaker=result.speaker,
                 expires_in=expires_in,
                 expires_at=expires_at,
                 cached=False,
@@ -1085,6 +1437,8 @@ def create_full_book_recap_audio(
             book_id=book_id,
             audio_url=local_stream_url,
             content_type=result.content_type,
+            language_code=result.language_code,
+            speaker=result.speaker,
             expires_in=None,
             expires_at=None,
             cached=False,

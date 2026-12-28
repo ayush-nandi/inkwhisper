@@ -1,11 +1,14 @@
 import io
 import logging
 import posixpath
+import re
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+
+from app.core.languages import detect_language_from_text
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +40,9 @@ class EpubMetadata:
     author: str | None
     cover_bytes: bytes | None
     cover_extension: str | None
+    metadata_language: str | None = None
+    detected_language: str = "en-IN"
+    language_detection_source: str = "default"
 
 
 def sanitize_original_filename(filename: str | None) -> str:
@@ -171,6 +177,50 @@ def _extract_cover(
     return cover_bytes, extension
 
 
+_HTML_STRIP_RE = re.compile(r"<(?:script|style)[^>]*>.*?</(?:script|style)>|<[^>]+>", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_language_sample(
+    *,
+    archive: zipfile.ZipFile,
+    namelist: set[str],
+    opf_dir: str,
+    manifest_items: dict[str, tuple[str, str, str]],
+    spine_idrefs: list[str],
+    max_chars: int = 12000,
+    max_items: int = 5,
+) -> str:
+    """Read a lightweight plain-text sample from early spine items for language detection."""
+    samples: list[str] = []
+    collected = 0
+    for idref in spine_idrefs:
+        if len(samples) >= max_items or collected >= max_chars:
+            break
+        entry = manifest_items.get(idref)
+        if entry is None:
+            continue
+        href, media_type, _ = entry
+        if media_type not in ("application/xhtml+xml", "text/html"):
+            continue
+        try:
+            member_path = _normalize_archive_path(href, base_dir=opf_dir)
+            if member_path not in namelist:
+                continue
+            raw_bytes = _read_zip_member_limited(archive, member_path, 512 * 1024)
+        except (InvalidEpubError, KeyError, zipfile.BadZipFile, RuntimeError):
+            continue
+        decoded = raw_bytes.decode("utf-8", errors="ignore")
+        body_match = re.search(r"<body[^>]*>(.*?)</body>", decoded, re.DOTALL | re.IGNORECASE)
+        body_html = body_match.group(1) if body_match else decoded
+        text = " ".join(_HTML_STRIP_RE.sub(" ", body_html).split())
+        if len(text) < 40:
+            continue
+        snippet = text[: max_chars - collected]
+        samples.append(snippet)
+        collected += len(snippet)
+    return "\n".join(samples)
+
+
 def _clean_text(value: str | None) -> str | None:
     if not value:
         return None
@@ -246,6 +296,8 @@ def parse_and_validate_epub(
 
         title: str | None = None
         authors: list[str] = []
+        metadata_languages: list[str] = []
+        spine_idrefs: list[str] = []
 
         if metadata_el is not None:
             for child in metadata_el:
@@ -256,12 +308,37 @@ def parse_and_validate_epub(
                     author_text = _clean_text(child.text)
                     if author_text:
                         authors.append(author_text)
+                elif name == "language":
+                    lang_text = _clean_text(child.text)
+                    if lang_text:
+                        metadata_languages.append(lang_text)
+
+        for child in opf_root:
+            if _local_name(child.tag) == "spine":
+                for itemref in child:
+                    if _local_name(itemref.tag) == "itemref":
+                        idref = itemref.attrib.get("idref", "").strip()
+                        if idref:
+                            spine_idrefs.append(idref)
 
         fallback_title = _clean_text(Path(original_filename).stem) or "Untitled"
         resolved_title = title or fallback_title
         resolved_author = _clean_text(", ".join(authors)) if authors else None
+        raw_metadata_lang = metadata_languages[0] if metadata_languages else None
 
         opf_dir = posixpath.dirname(opf_path)
+        sample_text = _extract_language_sample(
+            archive=archive,
+            namelist=namelist,
+            opf_dir=opf_dir,
+            manifest_items=manifest_items,
+            spine_idrefs=spine_idrefs,
+        )
+        detection = detect_language_from_text(
+            f"{resolved_title}\n{sample_text}",
+            metadata_language=raw_metadata_lang,
+        )
+
         cover_bytes, cover_extension = _extract_cover(
             archive=archive,
             namelist=namelist,
@@ -275,4 +352,7 @@ def parse_and_validate_epub(
         author=resolved_author,
         cover_bytes=cover_bytes,
         cover_extension=cover_extension,
+        metadata_language=raw_metadata_lang,
+        detected_language=detection.language_code,
+        language_detection_source=detection.source,
     )

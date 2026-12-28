@@ -181,6 +181,7 @@ def chat_env(tmp_path: Path):
             passages: list[tuple[str, str]],
             history: list[tuple[str, str]],
             is_completed: bool,
+            **kwargs: object,
         ) -> str:
             captured_calls.append(
                 {

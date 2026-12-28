@@ -75,7 +75,7 @@ def compute_recap_audio_cache_hash(
     *,
     text: str,
     model: str,
-    speaker: str,
+    speaker: str | None,
     language_code: str,
     output_format: str,
 ) -> str:
@@ -84,7 +84,7 @@ def compute_recap_audio_cache_hash(
         {
             "text": text.strip(),
             "model": model.strip(),
-            "speaker": speaker.strip(),
+            "speaker": (speaker or "").strip(),
             "language_code": language_code.strip(),
             "output_format": output_format.strip().lower(),
         },
@@ -108,6 +108,7 @@ def compute_full_book_recap_cache_hash(
     chunk_max_tokens: int,
     chunk_char_limit: int,
     prompt_version: str,
+    language_code: str = "en-IN",
 ) -> str:
     """Compute a deterministic cache hash for a book's full-book text recap."""
     canonical = json.dumps(
@@ -120,6 +121,7 @@ def compute_full_book_recap_cache_hash(
             "chunk_max_tokens": chunk_max_tokens,
             "chunk_char_limit": chunk_char_limit,
             "prompt_version": prompt_version.strip(),
+            "language_code": language_code.strip(),
         },
         sort_keys=True,
         ensure_ascii=False,

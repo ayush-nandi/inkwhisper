@@ -117,6 +117,7 @@ def full_recap_env(tmp_path: Path):
             text: str,
             title: str,
             author: str | None = None,
+            **_kwargs: object,
         ) -> FullBookRecapResult:
             captured_llm.append({"text": text, "title": title, "author": author})
             return FullBookRecapResult(
@@ -137,7 +138,7 @@ def full_recap_env(tmp_path: Path):
             )
 
     class FakeTtsClient:
-        def synthesize_text(self, text: str) -> TtsSynthesisResult:
+        def synthesize_text(self, text: str, **_kwargs: object) -> TtsSynthesisResult:
             captured_tts.append(text)
             return TtsSynthesisResult(
                 audio_bytes=sample_wav,
@@ -297,7 +298,7 @@ def test_full_book_recap_handles_empty_epub_and_sarvam_failure(full_recap_env) -
     _save_progress(client, book_id, 100.0)
 
     class FailingSarvamClient:
-        def generate_full_book_recap(self, *, text: str, title: str, author: str | None = None):
+        def generate_full_book_recap(self, *, text: str, title: str, author: str | None = None, **_kwargs: object):
             raise SarvamServiceError("Sarvam timed out.", status_code=504)
 
     app.dependency_overrides[get_sarvam_client] = lambda: FailingSarvamClient()
@@ -462,7 +463,7 @@ def test_full_book_recap_persistent_cache_survives_restart(tmp_path: Path) -> No
 
     class CountingSarvamClient:
         def generate_full_book_recap(
-            self, *, text: str, title: str, author: str | None = None
+            self, *, text: str, title: str, author: str | None = None, **_kwargs: object
         ) -> FullBookRecapResult:
             nonlocal llm_calls
             llm_calls += 1
@@ -748,7 +749,7 @@ def test_full_book_recap_single_flight_deduplicates_concurrent_requests(
 
     class SlowSarvamClient:
         def generate_full_book_recap(
-            self, *, text: str, title: str, author: str | None = None
+            self, *, text: str, title: str, author: str | None = None, **_kwargs: object
         ) -> FullBookRecapResult:
             nonlocal call_count
             with count_lock:

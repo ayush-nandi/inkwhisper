@@ -6,7 +6,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.languages import list_supported_languages_payload
 from app.db.session import get_db
+from app.schemas.chat import SupportedLanguageResponse
 from app.schemas.health import DatabaseHealthResponse, HealthResponse
 
 logger = logging.getLogger(__name__)
@@ -39,3 +41,12 @@ def database_health_check(db: Session = Depends(get_db)) -> DatabaseHealthRespon
         service=settings.app_name,
         database="connected",
     )
+
+
+@router.get("/languages", response_model=list[SupportedLanguageResponse], tags=["languages"])
+def list_supported_languages() -> list[SupportedLanguageResponse]:
+    """Return the centralized list of supported reading and companion languages."""
+    return [
+        SupportedLanguageResponse.model_validate(item)
+        for item in list_supported_languages_payload()
+    ]

@@ -11,6 +11,7 @@ import httpx
 from fastapi import Depends
 
 from app.core.config import Settings, get_settings
+from app.core.languages import build_response_language_instruction, get_language_spec
 
 logger = logging.getLogger(__name__)
 
@@ -186,9 +187,24 @@ def build_full_book_narration_text(
     character_development: str,
     themes: list[str],
     ending: str,
+    language_code: str | None = None,
 ) -> str:
     """Format a structured full-book recap into natural spoken prose for TTS."""
-    parts: list[str] = [f"Full book recap of {title}."]
+    spec = get_language_spec(language_code)
+    if spec.code != "en-IN":
+        # Avoid injecting English section headings into non-English narration.
+        parts = [overall_story] if overall_story else []
+        if major_events:
+            parts.append(" ".join(event.strip() for event in major_events if event.strip()))
+        if character_development:
+            parts.append(character_development)
+        if themes:
+            parts.append(", ".join(theme.strip() for theme in themes if theme.strip()))
+        if ending:
+            parts.append(ending)
+        return "\n\n".join(part for part in parts if part)
+
+    parts = [f"Full book recap of {title}."]
     if overall_story:
         parts.append(overall_story)
     if major_events:
@@ -221,7 +237,12 @@ def _as_clean_str_list(value: object) -> list[str]:
     return []
 
 
-def _parse_full_book_response(raw_text: str, *, title: str) -> FullBookRecapResult:
+def _parse_full_book_response(
+    raw_text: str,
+    *,
+    title: str,
+    language_code: str | None = None,
+) -> FullBookRecapResult:
     """Parse structured JSON returned for a full-book recap, with safe prose fallback."""
     cleaned = raw_text.strip()
     fence_match = _CODE_FENCE_RE.match(cleaned)
@@ -255,6 +276,7 @@ def _parse_full_book_response(raw_text: str, *, title: str) -> FullBookRecapResu
                 character_development=character_development,
                 themes=themes,
                 ending=ending,
+                language_code=language_code,
             )
             return FullBookRecapResult(
                 overall_story=overall_story,
@@ -619,6 +641,7 @@ class SarvamClient:
         text: str,
         title: str,
         author: str | None = None,
+        response_language: str = "en-IN",
     ) -> RecapGenerationResult:
         """Generate a spoiler-free recap in reading order using bounded chunks."""
         chunks = split_text_into_chunks(text, self._chunk_char_limit)
@@ -637,6 +660,7 @@ class SarvamClient:
             )
 
         metadata_header = self._build_metadata_header(title, author)
+        lang_instruction = build_response_language_instruction(response_language)
 
         if len(chunks) == 1:
             user_content = (
@@ -647,7 +671,7 @@ class SarvamClient:
                 "Provide a concise spoiler-free recap of the excerpt above."
             )
             recap = self._call_chat_completion(
-                system_prompt=SINGLE_RECAP_SYSTEM_PROMPT,
+                system_prompt=f"{SINGLE_RECAP_SYSTEM_PROMPT}\n\n{lang_instruction}",
                 user_content=user_content,
                 max_tokens=self._max_tokens,
             )
@@ -655,6 +679,8 @@ class SarvamClient:
 
         summaries: list[str] = []
         total_chunks = len(chunks)
+        chunk_prompt = f"{CHUNK_SUMMARY_SYSTEM_PROMPT}\n\n{lang_instruction}"
+        synthesis_prompt = f"{SYNTHESIS_SYSTEM_PROMPT}\n\n{lang_instruction}"
         for index, chunk in enumerate(chunks, start=1):
             user_content = (
                 f"{metadata_header}\n"
@@ -665,7 +691,7 @@ class SarvamClient:
                 "Summarize only this section in reading order."
             )
             summary = self._call_chat_completion(
-                system_prompt=CHUNK_SUMMARY_SYSTEM_PROMPT,
+                system_prompt=chunk_prompt,
                 user_content=user_content,
                 max_tokens=self._chunk_max_tokens,
             )
@@ -690,7 +716,7 @@ class SarvamClient:
                     "Condense these ordered section summaries without losing key plot events."
                 )
                 condensed = self._call_chat_completion(
-                    system_prompt=SYNTHESIS_SYSTEM_PROMPT,
+                    system_prompt=synthesis_prompt,
                     user_content=user_content,
                     max_tokens=self._chunk_max_tokens,
                 )
@@ -705,7 +731,7 @@ class SarvamClient:
             "Write a single concise spoiler-free recap combining these ordered summaries."
         )
         final_recap = self._call_chat_completion(
-            system_prompt=SYNTHESIS_SYSTEM_PROMPT,
+            system_prompt=synthesis_prompt,
             user_content=synthesis_user_content,
             max_tokens=self._max_tokens,
         )
@@ -717,6 +743,7 @@ class SarvamClient:
         text: str,
         title: str,
         author: str | None = None,
+        response_language: str = "en-IN",
     ) -> FullBookRecapResult:
         """Generate a structured full-book recap across all chapters in reading order."""
         chunks = split_text_into_chunks(text, self._chunk_char_limit)
@@ -735,6 +762,14 @@ class SarvamClient:
             )
 
         metadata_header = self._build_metadata_header(title, author)
+        lang_instruction = build_response_language_instruction(response_language)
+        chunk_prompt = f"{FULL_BOOK_CHUNK_SYSTEM_PROMPT}\n\n{lang_instruction}"
+        synthesis_prompt = (
+            f"{FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT}\n\n{lang_instruction}\n"
+            "Keep the JSON keys strictly in English (`overall_story`, `major_events`, "
+            "`character_development`, `themes`, `ending`), and write all JSON string VALUES "
+            "in the requested response language."
+        )
         total_chunks = len(chunks)
 
         if total_chunks == 1:
@@ -746,11 +781,15 @@ class SarvamClient:
                 "Generate the complete structured JSON full-book recap."
             )
             raw = self._call_chat_completion(
-                system_prompt=FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT,
+                system_prompt=synthesis_prompt,
                 user_content=user_content,
                 max_tokens=self._max_tokens,
             )
-            parsed = _parse_full_book_response(raw, title=title)
+            parsed = _parse_full_book_response(
+                raw,
+                title=title,
+                language_code=response_language,
+            )
             return FullBookRecapResult(
                 overall_story=parsed.overall_story,
                 major_events=parsed.major_events,
@@ -772,7 +811,7 @@ class SarvamClient:
                 "Summarize this section thoroughly in reading order."
             )
             summary = self._call_chat_completion(
-                system_prompt=FULL_BOOK_CHUNK_SYSTEM_PROMPT,
+                system_prompt=chunk_prompt,
                 user_content=user_content,
                 max_tokens=self._chunk_max_tokens,
             )
@@ -805,7 +844,7 @@ class SarvamClient:
                     "character arcs, themes, or ending details."
                 )
                 return self._call_chat_completion(
-                    system_prompt=FULL_BOOK_CHUNK_SYSTEM_PROMPT,
+                    system_prompt=chunk_prompt,
                     user_content=user_content,
                     max_tokens=self._chunk_max_tokens,
                 )
@@ -825,11 +864,15 @@ class SarvamClient:
             "Generate the complete structured JSON full-book recap combining these ordered summaries."
         )
         raw_final = self._call_chat_completion(
-            system_prompt=FULL_BOOK_SYNTHESIS_SYSTEM_PROMPT,
+            system_prompt=synthesis_prompt,
             user_content=synthesis_user_content,
             max_tokens=self._max_tokens,
         )
-        parsed = _parse_full_book_response(raw_final, title=title)
+        parsed = _parse_full_book_response(
+            raw_final,
+            title=title,
+            language_code=response_language,
+        )
         return FullBookRecapResult(
             overall_story=parsed.overall_story,
             major_events=parsed.major_events,
@@ -849,6 +892,10 @@ class SarvamClient:
         passages: list[tuple[str, str]],
         history: list[tuple[str, str]],
         is_completed: bool,
+        response_language: str = "en-IN",
+        book_language: str | None = None,
+        selected_passage: str | None = None,
+        passage_action: str | None = None,
     ) -> str:
         """Generate a grounded, spoiler-aware chat answer using Sarvam AI.
 
@@ -857,6 +904,12 @@ class SarvamClient:
         safe `(role, content)` pairs.
         """
         metadata_header = self._build_metadata_header(title, author)
+        book_lang_spec = get_language_spec(book_language) if book_language else None
+        book_lang_line = (
+            f"\nOriginal Book Language: {book_lang_spec.english_name} ({book_lang_spec.code})"
+            if book_lang_spec
+            else ""
+        )
         mode_note = (
             "Reader Status: Completed the book (full-book discussion permitted)."
             if is_completed
@@ -882,24 +935,46 @@ class SarvamClient:
                 "</conversation_history>"
             )
 
+        passage_section = ""
+        if selected_passage and selected_passage.strip():
+            action_labels = {
+                "explain": "Explain this passage clearly and naturally.",
+                "translate": "Translate this passage faithfully into the requested response language, preserving tone and names.",
+                "clarify": "Clarify the characters, references, idioms, or difficult language in this passage.",
+                "custom": "Answer the reader's question specifically about this selected passage.",
+            }
+            action_directive = action_labels.get(
+                (passage_action or "custom").lower(),
+                action_labels["custom"],
+            )
+            passage_section = (
+                "\n\n<selected_passage>\n"
+                f"{selected_passage.strip()}\n"
+                "</selected_passage>\n"
+                f"Passage Task: {action_directive}"
+            )
+
         user_content = (
-            f"{metadata_header}\n"
+            f"{metadata_header}{book_lang_line}\n"
             f"{mode_note}\n\n"
             "<book_passages>\n"
             f"{passage_blocks}\n"
             "</book_passages>"
-            f"{history_section}\n\n"
+            f"{history_section}"
+            f"{passage_section}\n\n"
             "<reader_question>\n"
             f"{question}\n"
             "</reader_question>\n\n"
             "Respond helpfully following all system rules."
         )
 
-        system_prompt = (
+        base_system_prompt = (
             CHAT_FULL_BOOK_SYSTEM_PROMPT
             if is_completed
             else CHAT_SPOILER_SAFE_SYSTEM_PROMPT
         )
+        lang_instruction = build_response_language_instruction(response_language)
+        system_prompt = f"{base_system_prompt}\n\n{lang_instruction}"
         return self._call_chat_completion(
             system_prompt=system_prompt,
             user_content=user_content,

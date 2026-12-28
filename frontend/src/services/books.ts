@@ -20,12 +20,37 @@ async function authenticatedFetch(
   return fetch(input, { ...init, headers })
 }
 
+export interface SupportedLanguage {
+  code: string
+  english_name: string
+  native_name: string
+  tts_supported: boolean
+  llm_supported: boolean
+}
+
+export const FALLBACK_SUPPORTED_LANGUAGES: SupportedLanguage[] = [
+  { code: 'en-IN', english_name: 'English', native_name: 'English', tts_supported: true, llm_supported: true },
+  { code: 'hi-IN', english_name: 'Hindi', native_name: 'हिन्दी', tts_supported: true, llm_supported: true },
+  { code: 'bn-IN', english_name: 'Bengali', native_name: 'বাংলা', tts_supported: true, llm_supported: true },
+  { code: 'gu-IN', english_name: 'Gujarati', native_name: 'ગુજરાતી', tts_supported: true, llm_supported: true },
+  { code: 'kn-IN', english_name: 'Kannada', native_name: 'ಕನ್ನಡ', tts_supported: true, llm_supported: true },
+  { code: 'ml-IN', english_name: 'Malayalam', native_name: 'മലയാളം', tts_supported: true, llm_supported: true },
+  { code: 'mr-IN', english_name: 'Marathi', native_name: 'मराठी', tts_supported: true, llm_supported: true },
+  { code: 'od-IN', english_name: 'Odia', native_name: 'ଓଡ଼ିଆ', tts_supported: true, llm_supported: true },
+  { code: 'pa-IN', english_name: 'Punjabi', native_name: 'ਪੰਜਾਬੀ', tts_supported: true, llm_supported: true },
+  { code: 'ta-IN', english_name: 'Tamil', native_name: 'தமிழ்', tts_supported: true, llm_supported: true },
+  { code: 'te-IN', english_name: 'Telugu', native_name: 'తెలుగు', tts_supported: true, llm_supported: true },
+]
+
 export interface Book {
   id: string
   title: string
   author: string | null
   original_filename: string
   cover_url: string | null
+  detected_language?: string | null
+  language?: string
+  language_detection_source?: string | null
   created_at: string
   updated_at: string
 }
@@ -54,12 +79,16 @@ export interface RecapResponse {
   progress_percent: number
   chunk_count: number
   characters_processed: number
+  language_code?: string
+  message_id?: string | null
   generated_at: string
 }
 
 export interface RecapAudioRequest {
   text: string
-  cfi: string
+  cfi?: string | null
+  language_code?: string | null
+  message_id?: string | null
 }
 
 export interface FullBookRecapResponse {
@@ -75,6 +104,8 @@ export interface FullBookRecapResponse {
   chunk_count: number
   characters_processed: number
   cached: boolean
+  language_code?: string
+  message_id?: string | null
   generated_at: string
 }
 
@@ -82,6 +113,8 @@ export interface FullBookRecapAudioResponse {
   book_id: string
   audio_url: string
   content_type: string
+  language_code?: string
+  speaker?: string | null
   expires_in: number | null
   expires_at: string | null
   cached: boolean
@@ -284,17 +317,69 @@ export async function saveReadingProgress(
   return (await response.json()) as ReadingProgress
 }
 
+export async function fetchSupportedLanguages(
+  signal?: AbortSignal,
+): Promise<SupportedLanguage[]> {
+  try {
+    const response = await fetch(`${getApiBaseUrl()}/api/v1/languages`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal,
+    })
+    if (!response.ok) {
+      return FALLBACK_SUPPORTED_LANGUAGES
+    }
+    const data: unknown = await response.json()
+    if (Array.isArray(data) && data.length > 0) {
+      return data as SupportedLanguage[]
+    }
+  } catch {
+    // Fall back to canonical static list if offline.
+  }
+  return FALLBACK_SUPPORTED_LANGUAGES
+}
+
+export async function updateBookLanguage(
+  bookId: string,
+  language: string,
+  signal?: AbortSignal,
+): Promise<Book> {
+  const response = await authenticatedFetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/language`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ language }),
+      signal,
+    },
+  )
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to update book language (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+  return (await response.json()) as Book
+}
+
 export async function generateRecap(
   bookId: string,
   signal?: AbortSignal,
+  languageCode?: string,
 ): Promise<RecapResponse> {
   const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/recap`,
     {
       method: 'POST',
       headers: {
+        'Content-Type': 'application/json',
         Accept: 'application/json',
       },
+      body: JSON.stringify(languageCode ? { language_code: languageCode } : {}),
       signal,
     },
   )
@@ -352,14 +437,17 @@ export async function generateRecapAudio(
 export async function generateFullBookRecap(
   bookId: string,
   signal?: AbortSignal,
+  languageCode?: string,
 ): Promise<FullBookRecapResponse> {
   const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/recap/full`,
     {
       method: 'POST',
       headers: {
+        'Content-Type': 'application/json',
         Accept: 'application/json',
       },
+      body: JSON.stringify(languageCode ? { language_code: languageCode } : {}),
       signal,
     },
   )
@@ -417,6 +505,29 @@ export async function generateFullBookRecapAudio(
   }
 }
 
+export type ChatMessageType =
+  | 'chat'
+  | 'recap_partial'
+  | 'recap_full'
+  | 'passage_question'
+
+export type PassageAction = 'explain' | 'translate' | 'clarify' | 'custom'
+
+export interface PassageContext {
+  text: string
+  action?: PassageAction
+  chapter_href?: string | null
+  cfi?: string | null
+}
+
+export interface RecapAudioMetadata {
+  language_code?: string
+  speaker?: string | null
+  cache_hash?: string
+  content_type?: string
+  size_bytes?: number
+}
+
 export interface ChatSourceReference {
   chapter_title: string | null
   chapter_href: string
@@ -428,7 +539,10 @@ export interface ChatSourceReference {
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
+  message_type?: ChatMessageType
+  language_code?: string | null
   content: string
+  metadata?: Record<string, unknown> | null
   sources: ChatSourceReference[]
   boundary_chapter_href: string | null
   boundary_progress_percent: number | null
@@ -442,9 +556,18 @@ export interface ChatHistoryResponse {
   messages: ChatMessage[]
   is_completed: boolean
   has_progress: boolean
+  book_language?: string
+  response_language?: string
   retrieval_mode: string
   index_status: string
   chunk_count: number
+}
+
+export interface ChatPreferencesResponse {
+  book_id: string
+  conversation_id: string
+  book_language: string
+  response_language: string
 }
 
 export interface ChatResponse {
@@ -456,6 +579,7 @@ export interface ChatResponse {
   boundary_cfi: string
   boundary_chapter_href: string | null
   boundary_progress_percent: number
+  response_language?: string
   retrieval_mode: string
   passages_used: number
   history_messages_used: number
@@ -464,6 +588,39 @@ export interface ChatResponse {
 export interface ChatClearResponse {
   book_id: string
   deleted_messages: number
+}
+
+export function getCachedRecapAudioUrl(bookId: string, cacheHash: string): string {
+  return `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/recap/full/audio/${encodeURIComponent(cacheHash)}`
+}
+
+export async function updateChatPreferences(
+  bookId: string,
+  responseLanguage: string,
+  signal?: AbortSignal,
+): Promise<ChatPreferencesResponse> {
+  const response = await authenticatedFetch(
+    `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/chat/preferences`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ response_language: responseLanguage }),
+      signal,
+    },
+  )
+
+  if (!response.ok) {
+    const message = await readErrorMessage(
+      response,
+      `Failed to update language preference (status ${response.status}).`,
+    )
+    throw new ApiError(message, response.status)
+  }
+
+  return (await response.json()) as ChatPreferencesResponse
 }
 
 export async function fetchChatHistory(
@@ -496,7 +653,19 @@ export async function sendChatMessage(
   bookId: string,
   question: string,
   signal?: AbortSignal,
+  options?: {
+    languageCode?: string
+    passage?: PassageContext | null
+  },
 ): Promise<ChatResponse> {
+  const body: Record<string, unknown> = { question }
+  if (options?.languageCode) {
+    body.language_code = options.languageCode
+  }
+  if (options?.passage) {
+    body.passage = options.passage
+  }
+
   const response = await authenticatedFetch(
     `${getApiBaseUrl()}/api/v1/books/${encodeURIComponent(bookId)}/chat`,
     {
@@ -505,7 +674,7 @@ export async function sendChatMessage(
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify({ question }),
+      body: JSON.stringify(body),
       signal,
     },
   )

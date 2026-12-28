@@ -9,7 +9,6 @@ import { BookChatDrawer } from '../components/BookChatDrawer'
 import { RecapAudioPlayer } from '../components/RecapAudioPlayer'
 import {
   IconArrowLeft,
-  IconBookmark,
   IconChevronLeft,
   IconChevronRight,
   IconList,
@@ -31,6 +30,7 @@ import {
   saveReadingProgress,
   type Book,
   type FullBookRecapResponse,
+  type PassageContext,
   type ReadingProgressUpdate,
   type RecapResponse,
 } from '../services/books'
@@ -314,25 +314,61 @@ const SAVE_DEBOUNCE_MS = 600
 const THEME_STORAGE_KEY = 'inkwhisper.reader.theme'
 const FONT_SIZE_STORAGE_KEY = 'inkwhisper.reader.fontSize'
 
+// Apply theme colors with `!important` on readable elements so embedded EPUB
+// stylesheets (e.g. `p { color: #000 }`, `color: initial`, `.calibre { color }`)
+// and inline `style="color:..."` attributes cannot break Night/Paper contrast.
+// Deliberately leaves font-family, font-size, alignment, and spacing untouched
+// to preserve original typography across all languages and scripts.
+const READABLE_TEXT_ELEMENTS =
+  ':where(p, div, span, li, ul, ol, dl, dt, dd, blockquote, h1, h2, h3, h4, h5, h6, table, thead, tbody, tfoot, tr, td, th, caption, figure, figcaption, article, section, header, footer, aside, main, nav, em, strong, b, i, u, s, del, ins, small, sub, sup, mark, cite, q, abbr, dfn, time, address, pre, code, kbd, samp, var, font, label, summary, details, ruby, rt, rp)'
+
 const READER_THEMES: Record<ReaderTheme, Record<string, Record<string, string>>> = {
   light: {
+    html: {
+      'background-color': '#f5f1e8 !important',
+      'color-scheme': 'light',
+    },
     'body.light': {
-      color: '#20211f',
-      background: '#f5f1e8',
+      color: '#20211f !important',
+      'background-color': '#f5f1e8 !important',
+      background: '#f5f1e8 !important',
       'line-height': '1.7',
     },
-    'body.light a, body.light a:link, body.light a:visited': {
-      color: '#a6382d',
+    [`body.light ${READABLE_TEXT_ELEMENTS}`]: {
+      color: 'inherit !important',
+      'background-color': 'transparent !important',
+    },
+    'body.light a, body.light a:link, body.light a:visited, body.light a *': {
+      color: '#a6382d !important',
+      'background-color': 'transparent !important',
+    },
+    'body.light ::selection': {
+      background: 'rgba(166, 56, 45, 0.22) !important',
+      color: '#20211f !important',
     },
   },
   dark: {
+    html: {
+      'background-color': '#191815 !important',
+      'color-scheme': 'dark',
+    },
     'body.dark': {
-      color: '#e8e2d7',
-      background: '#191815',
+      color: '#e8e2d7 !important',
+      'background-color': '#191815 !important',
+      background: '#191815 !important',
       'line-height': '1.7',
     },
-    'body.dark a, body.dark a:link, body.dark a:visited': {
-      color: '#df8c7e',
+    [`body.dark ${READABLE_TEXT_ELEMENTS}`]: {
+      color: 'inherit !important',
+      'background-color': 'transparent !important',
+    },
+    'body.dark a, body.dark a:link, body.dark a:visited, body.dark a *': {
+      color: '#df8c7e !important',
+      'background-color': 'transparent !important',
+    },
+    'body.dark ::selection': {
+      background: 'rgba(223, 140, 126, 0.34) !important',
+      color: '#f5f1e8 !important',
     },
   },
 }
@@ -559,6 +595,9 @@ export function ReaderPage() {
   const [renderError, setRenderError] = useState<string | null>(null)
   const [recapOpen, setRecapOpen] = useState(false)
   const [chatOpen, setChatOpen] = useState(false)
+  const [selectionPrompt, setSelectionPrompt] = useState<PassageContext | null>(null)
+  const [pendingPassage, setPendingPassage] = useState<PassageContext | null>(null)
+  const [bookLanguageOverride, setBookLanguageOverride] = useState<string | null>(null)
   const [recapMode, setRecapMode] = useState<RecapMode>('partial')
   const [recapState, setRecapState] = useState<RecapState>({ status: 'idle' })
   const [fullRecapState, setFullRecapState] = useState<FullBookRecapState>({
@@ -1069,6 +1108,7 @@ export function ReaderPage() {
       setCurrentCfi(cfi)
       setChapterHref(nextChapter)
       setProgressPercent(nextPercent)
+      setSelectionPrompt(null)
       if (reachedEnd || nextPercent >= COMPLETION_THRESHOLD_PERCENT) {
         setIsBookAtEnd(true)
       }
@@ -1103,8 +1143,32 @@ export function ReaderPage() {
       }
     }
 
+    const handleTextSelected = (
+      cfiRange: string,
+      contents?: { window?: Window },
+    ) => {
+      try {
+        const selected = contents?.window?.getSelection?.()?.toString?.() ?? ''
+        const cleaned = selected.trim().replace(/\s+/g, ' ')
+        if (cleaned.length < 3) {
+          setSelectionPrompt(null)
+          return
+        }
+        const bounded = cleaned.slice(0, 6000)
+        setSelectionPrompt({
+          text: bounded,
+          action: 'custom',
+          cfi: cfiRange || currentCfiRef.current,
+          chapter_href: currentChapterRef.current,
+        })
+      } catch {
+        setSelectionPrompt(null)
+      }
+    }
+
     rendition.on('relocated', handleRelocated)
     rendition.on('keyup', handleKeyUp)
+    rendition.on('selected', handleTextSelected)
 
     epubBook.loaded.navigation
       .then((navigation) => {
@@ -1495,6 +1559,7 @@ export function ReaderPage() {
       cancelled = true
       rendition.off('relocated', handleRelocated)
       rendition.off('keyup', handleKeyUp)
+      rendition.off('selected', handleTextSelected)
       epubBook.destroy()
       epubBookRef.current = null
       renditionRef.current = null
@@ -2459,57 +2524,20 @@ export function ReaderPage() {
 
           <button
             type="button"
-            className={`reader-btn reader-btn-quiet ${chatOpen ? 'is-active' : ''}`}
+            className={`reader-btn reader-btn-primary ${chatOpen ? 'is-active' : ''}`}
             onClick={() => {
               setSettingsOpen(false)
+              setRecapOpen(false)
               handleToggleChat()
             }}
             disabled={!isReadyToRead}
             aria-expanded={chatOpen}
-            aria-label="Book chat"
-            title="Book chat"
+            aria-label="Book Companion"
+            title="Book Companion"
           >
             <IconMessage size={16} />
-            <span className="reader-label-desktop">Chat</span>
+            <span className="reader-label-recap">Companion</span>
           </button>
-
-          <button
-            type="button"
-            className={`reader-btn reader-btn-primary ${recapOpen && recapMode === 'partial' ? 'is-active' : ''}`}
-            onClick={() => {
-              setSettingsOpen(false)
-              void handleRequestRecap()
-            }}
-            disabled={!isReadyToRead || isRecapBusy || isFullRecapBusy}
-            aria-label="Recap so far"
-          >
-            {isRecapBusy ? (
-              <span className="spinner" aria-hidden="true" />
-            ) : (
-              <IconBookmark size={15} />
-            )}
-            <span className="reader-label-recap">
-              {isRecapBusy ? 'Recapping…' : 'Recap'}
-            </span>
-          </button>
-
-          {isBookCompleted && (
-            <button
-              type="button"
-              className="reader-btn reader-btn-complete"
-              onClick={() => {
-                setSettingsOpen(false)
-                void handleRequestFullBookRecap()
-              }}
-              disabled={!isReadyToRead || isRecapBusy || isFullRecapBusy}
-              aria-label="Full Book Recap"
-            >
-              <span className="reader-label-desktop">
-                {isFullRecapBusy ? 'Generating…' : 'Full recap'}
-              </span>
-              <span className="reader-label-mobile">Full</span>
-            </button>
-          )}
         </div>
       </header>
 
@@ -2591,6 +2619,37 @@ export function ReaderPage() {
           >
             <IconChevronRight size={22} />
           </button>
+
+          {selectionPrompt && (
+            <div
+              className="selection-fab"
+              role="region"
+              aria-label="Selected passage action"
+            >
+              <button
+                type="button"
+                className="selection-fab-btn"
+                onClick={() => {
+                  setPendingPassage(selectionPrompt)
+                  setSelectionPrompt(null)
+                  setSettingsOpen(false)
+                  setRecapOpen(false)
+                  setChatOpen(true)
+                }}
+              >
+                <IconMessage size={15} />
+                <span>Ask InkWhisper</span>
+              </button>
+              <button
+                type="button"
+                className="selection-fab-close"
+                onClick={() => setSelectionPrompt(null)}
+                aria-label="Dismiss passage selection action"
+              >
+                <IconX size={14} />
+              </button>
+            </div>
+          )}
         </main>
 
         {recapOpen && (
@@ -2914,8 +2973,14 @@ export function ReaderPage() {
         {chatOpen && (
           <BookChatDrawer
             bookId={book.id}
+            bookTitle={book.title}
+            bookLanguage={bookLanguageOverride || book.language || book.detected_language || 'en-IN'}
+            currentCfi={currentCfi}
             isCompleted={isBookCompleted}
             isReadyToRead={isReadyToRead}
+            pendingPassage={pendingPassage}
+            onClearPendingPassage={() => setPendingPassage(null)}
+            onBookLanguageUpdated={(lang) => setBookLanguageOverride(lang)}
             onSaveProgressBeforeChat={saveProgressBeforeChat}
             onClose={() => setChatOpen(false)}
           />

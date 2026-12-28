@@ -3,6 +3,28 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.core.languages import DEFAULT_LANGUAGE_CODE, normalize_language_code
+
+
+def _validate_optional_lang(value: str | None) -> str | None:
+    if value is None or not value.strip():
+        return None
+    normalized = normalize_language_code(value)
+    if not normalized:
+        raise ValueError(f"Unsupported language code: {value!r}")
+    return normalized
+
+
+class RecapRequest(BaseModel):
+    """Optional request body for recap generation specifying target response language."""
+
+    language_code: str | None = Field(default=None, max_length=16)
+
+    @field_validator("language_code")
+    @classmethod
+    def validate_language_code(cls, value: str | None) -> str | None:
+        return _validate_optional_lang(value)
+
 
 class RecapResponse(BaseModel):
     """Generated spoiler-free recap and the reading position it covers."""
@@ -15,6 +37,8 @@ class RecapResponse(BaseModel):
     progress_percent: float
     chunk_count: int
     characters_processed: int
+    language_code: str = DEFAULT_LANGUAGE_CODE
+    message_id: UUID | None = None
     generated_at: datetime
 
 
@@ -23,6 +47,8 @@ class RecapAudioRequest(BaseModel):
 
     text: str = Field(..., min_length=1, max_length=20000)
     cfi: str | None = Field(default=None, max_length=2048)
+    language_code: str | None = Field(default=None, max_length=16)
+    message_id: UUID | None = None
 
     @field_validator("text")
     @classmethod
@@ -40,6 +66,11 @@ class RecapAudioRequest(BaseModel):
         stripped = value.strip()
         return stripped or None
 
+    @field_validator("language_code")
+    @classmethod
+    def validate_language_code(cls, value: str | None) -> str | None:
+        return _validate_optional_lang(value)
+
 
 class FullBookRecapResponse(BaseModel):
     """Structured full-book recap generated after completing a book."""
@@ -56,6 +87,8 @@ class FullBookRecapResponse(BaseModel):
     chunk_count: int
     characters_processed: int
     cached: bool
+    language_code: str = DEFAULT_LANGUAGE_CODE
+    message_id: UUID | None = None
     generated_at: datetime
 
 
@@ -65,6 +98,8 @@ class FullBookRecapAudioResponse(BaseModel):
     book_id: UUID
     audio_url: str
     content_type: str = "audio/wav"
+    language_code: str = DEFAULT_LANGUAGE_CODE
+    speaker: str | None = None
     expires_in: int | None = None
     expires_at: datetime | None = None
     cached: bool

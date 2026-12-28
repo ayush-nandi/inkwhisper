@@ -164,12 +164,12 @@ def supabase_env(monkeypatch: pytest.MonkeyPatch):
     sample_wav = make_wav_bytes(frame_count=80)
 
     class FakeSarvamClient:
-        def generate_recap(self, *, text: str, title: str, author: str | None = None):
+        def generate_recap(self, *, text: str, title: str, author: str | None = None, **_kwargs: object):
             captured_recap_texts.append(text)
             return RecapGenerationResult(recap="Spoiler-free recap.", chunk_count=1)
 
         def generate_full_book_recap(
-            self, *, text: str, title: str, author: str | None = None
+            self, *, text: str, title: str, author: str | None = None, **_kwargs: object
         ):
             captured_full_texts.append(text)
             return FullBookRecapResult(
@@ -183,7 +183,7 @@ def supabase_env(monkeypatch: pytest.MonkeyPatch):
             )
 
     class FakeTtsClient:
-        def synthesize_text(self, text: str) -> TtsSynthesisResult:
+        def synthesize_text(self, text: str, **_kwargs: object) -> TtsSynthesisResult:
             return TtsSynthesisResult(
                 audio_bytes=sample_wav,
                 content_type="audio/wav",
