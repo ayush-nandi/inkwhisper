@@ -388,6 +388,26 @@ class SarvamClient:
         self._full_book_max_chunks = settings.full_book_max_chunks
         self._chat_max_tokens = settings.chat_max_tokens
 
+    @property
+    def chunk_char_limit(self) -> int:
+        return self._chunk_char_limit
+
+    @property
+    def full_book_max_chunks(self) -> int:
+        return self._full_book_max_chunks
+
+    @property
+    def llm_max_concurrency(self) -> int:
+        return self._llm_max_concurrency
+
+    @property
+    def max_tokens(self) -> int:
+        return self._max_tokens
+
+    @property
+    def chunk_max_tokens(self) -> int:
+        return self._chunk_max_tokens
+
     def _call_chat_completion(
         self,
         *,
@@ -630,6 +650,20 @@ class SarvamClient:
             )
 
         return content.strip()
+
+    def run_text_completion(
+        self,
+        *,
+        system_prompt: str,
+        user_content: str,
+        max_tokens: int | None = None,
+    ) -> str:
+        """Public wrapper reusing existing Sarvam retry, timeout, and error handling."""
+        return self._call_chat_completion(
+            system_prompt=system_prompt,
+            user_content=user_content,
+            max_tokens=max_tokens if max_tokens is not None else self._max_tokens,
+        )
 
     def _build_metadata_header(self, title: str, author: str | None) -> str:
         author_line = f"\nAuthor: {author}" if author else ""

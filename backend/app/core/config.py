@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     full_book_max_chunks: int = 80
     full_book_recap_prompt_version: str = "full-book-v1"
     book_completion_threshold_percent: float = 98.0
+    podcast_completion_threshold_percent: float = 100.0
     sarvam_tts_api_url: str = "https://api.sarvam.ai/text-to-speech"
     sarvam_tts_model: str = "bulbul:v4-flash"
     sarvam_tts_speaker: str = "shubh_en_audiobook"
@@ -144,11 +145,14 @@ class Settings(BaseSettings):
             raise ValueError("token and recap chunk limits must be positive integers")
         return value
 
-    @field_validator("book_completion_threshold_percent")
+    @field_validator(
+        "book_completion_threshold_percent",
+        "podcast_completion_threshold_percent",
+    )
     @classmethod
     def validate_completion_threshold(cls, value: float) -> float:
         if not (0.0 < value <= 100.0):
-            raise ValueError("book_completion_threshold_percent must be in (0, 100]")
+            raise ValueError("completion threshold percent must be in (0, 100]")
         return value
 
     @field_validator("sarvam_tts_max_chars_per_chunk")

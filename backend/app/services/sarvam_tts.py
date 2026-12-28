@@ -254,6 +254,14 @@ class SarvamTtsClient:
         self._max_chunks = settings.sarvam_tts_max_chunks
         self._max_concurrency = settings.sarvam_tts_max_concurrency
 
+    @property
+    def model(self) -> str:
+        return self._model
+
+    @property
+    def max_chars_per_chunk(self) -> int:
+        return self._max_chars_per_chunk
+
     def resolve_voice(self, language_code: str | None = None) -> tuple[str, str]:
         """Resolve `(effective_language_code, verified_speaker)` safely."""
         if not language_code:
@@ -282,6 +290,7 @@ class SarvamTtsClient:
         total_chunks: int,
         language_code: str,
         speaker: str | None,
+        output_format: str | None = None,
     ) -> bytes:
         if not self._api_key:
             raise SarvamTtsError(
@@ -289,6 +298,7 @@ class SarvamTtsClient:
                 status_code=503,
             )
 
+        effective_codec = (output_format or self._output_format).strip().lower()
         headers = {
             "api-subscription-key": self._api_key,
             "Content-Type": "application/json",
@@ -298,7 +308,7 @@ class SarvamTtsClient:
             "text": text,
             "language_code": language_code,
             "model": self._model,
-            "output_audio_codec": self._output_format,
+            "output_audio_codec": effective_codec,
         }
         if speaker:
             payload["speaker"] = speaker
@@ -574,6 +584,48 @@ class SarvamTtsClient:
             chunk_count=total_chunks,
             language_code=effective_lang,
             speaker=effective_speaker,
+        )
+
+    def synthesize_mp3_chunk(
+        self,
+        text: str,
+        *,
+        language_code: str,
+        speaker: str,
+        chunk_index: int = 1,
+        total_chunks: int = 1,
+    ) -> bytes:
+        """Synthesize a single validated text unit as native MP3 (Bulbul v4 Flash).
+
+        Does not affect existing WAV recap synthesis (`synthesize_text`).
+        Never truncates input text; rejects oversized chunks with HTTP 422.
+        """
+        cleaned = (text or "").strip()
+        if not cleaned:
+            raise SarvamTtsError("Podcast dialogue text must not be empty.", status_code=422)
+        if len(cleaned) > self._max_chars_per_chunk:
+            raise SarvamTtsError(
+                f"TTS chunk length ({len(cleaned)} chars) exceeds limit "
+                f"({self._max_chars_per_chunk} chars).",
+                status_code=422,
+            )
+        try:
+            spec = get_language_spec(language_code)
+            validated_speaker = validate_tts_speaker_for_language(
+                speaker,
+                spec.code,
+                model=self._model,
+            )
+        except ValueError as exc:
+            raise SarvamTtsError(str(exc), status_code=422) from exc
+
+        return self._synthesize_chunk(
+            cleaned,
+            chunk_index=chunk_index,
+            total_chunks=total_chunks,
+            language_code=spec.code,
+            speaker=validated_speaker,
+            output_format="mp3",
         )
 
 

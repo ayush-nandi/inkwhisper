@@ -14,6 +14,27 @@ from dataclasses import dataclass
 DEFAULT_LANGUAGE_CODE = "en-IN"
 _V4_SPEAKER_ID_RE = re.compile(r"^[a-z][a-z0-9]*_([a-z]+)_[a-z][a-z0-9]*$")
 
+# Canonical dual-host archetypes and personalities shared across all 11 languages
+# so the language registry, outline prompts, and dialogue prompts never drift.
+PODCAST_HOST_A_ARCHETYPE = "The Analyst"
+PODCAST_HOST_B_ARCHETYPE = "The Curious Reader"
+PODCAST_HOST_A_PERSONALITY = (
+    "Thoughtful and analytical. Explores themes, symbolism, character development, "
+    "motivations, and relationships. Offers deeper interpretations."
+)
+PODCAST_HOST_B_PERSONALITY = (
+    "Conversational and curious. Asks natural follow-up questions, respectfully "
+    "challenges interpretations, raises observations, and offers alternative perspectives."
+)
+
+
+@dataclass(frozen=True)
+class PodcastHostSpec:
+    role: str  # "host_a" | "host_b"
+    name: str
+    personality: str
+    speaker: str
+
 
 @dataclass(frozen=True)
 class LanguageSpec:
@@ -25,6 +46,8 @@ class LanguageSpec:
     default_tts_speaker: str
     # Valid language tag token(s) in <name>_<tag>_<style> for this language.
     speaker_lang_tags: tuple[str, ...]
+    # Two distinct, live-verified Bulbul v4 Flash host personas for Podcast Studio.
+    podcast_hosts: tuple[PodcastHostSpec, PodcastHostSpec]
     tts_supported: bool = True
     llm_supported: bool = True
 
@@ -37,6 +60,20 @@ SUPPORTED_LANGUAGES: tuple[LanguageSpec, ...] = (
         iso_tags=("en", "eng", "en-in", "en-us", "en-gb", "en-au", "en-ca"),
         default_tts_speaker="shubh_en_audiobook",
         speaker_lang_tags=("en", "enhi"),
+        podcast_hosts=(
+            PodcastHostSpec(
+                role="host_a",
+                name="Shubh",
+                personality=PODCAST_HOST_A_PERSONALITY,
+                speaker="shubh_en_audiobook",
+            ),
+            PodcastHostSpec(
+                role="host_b",
+                name="Aditi",
+                personality=PODCAST_HOST_B_PERSONALITY,
+                speaker="aditi_en_stories",
+            ),
+        ),
     ),
     LanguageSpec(
         code="hi-IN",
@@ -45,6 +82,20 @@ SUPPORTED_LANGUAGES: tuple[LanguageSpec, ...] = (
         iso_tags=("hi", "hin", "hi-in"),
         default_tts_speaker="kavya_hi_conversational",
         speaker_lang_tags=("hi", "enhi"),
+        podcast_hosts=(
+            PodcastHostSpec(
+                role="host_a",
+                name="Kavya",
+                personality=PODCAST_HOST_A_PERSONALITY,
+                speaker="kavya_hi_conversational",
+            ),
+            PodcastHostSpec(
+                role="host_b",
+                name="Manan",
+                personality=PODCAST_HOST_B_PERSONALITY,
+                speaker="manan_hi_conversational",
+            ),
+        ),
     ),
     LanguageSpec(
         code="bn-IN",
@@ -53,6 +104,20 @@ SUPPORTED_LANGUAGES: tuple[LanguageSpec, ...] = (
         iso_tags=("bn", "ben", "bn-in", "bn-bd", "bangla"),
         default_tts_speaker="roopa_bn_conversational",
         speaker_lang_tags=("bn",),
+        podcast_hosts=(
+            PodcastHostSpec(
+                role="host_a",
+                name="Roopa",
+                personality=PODCAST_HOST_A_PERSONALITY,
+                speaker="roopa_bn_conversational",
+            ),
+            PodcastHostSpec(
+                role="host_b",
+                name="Arnab",
+                personality=PODCAST_HOST_B_PERSONALITY,
+                speaker="arnab_bn_conversation",
+            ),
+        ),
     ),
     LanguageSpec(
         code="gu-IN",
@@ -61,6 +126,20 @@ SUPPORTED_LANGUAGES: tuple[LanguageSpec, ...] = (
         iso_tags=("gu", "guj", "gu-in"),
         default_tts_speaker="pooja_gu_conversational",
         speaker_lang_tags=("gu",),
+        podcast_hosts=(
+            PodcastHostSpec(
+                role="host_a",
+                name="Pooja",
+                personality=PODCAST_HOST_A_PERSONALITY,
+                speaker="pooja_gu_conversational",
+            ),
+            PodcastHostSpec(
+                role="host_b",
+                name="Bhavik",
+                personality=PODCAST_HOST_B_PERSONALITY,
+                speaker="bhavik_gu_conversation",
+            ),
+        ),
     ),
     LanguageSpec(
         code="kn-IN",
@@ -69,6 +148,20 @@ SUPPORTED_LANGUAGES: tuple[LanguageSpec, ...] = (
         iso_tags=("kn", "kan", "kn-in"),
         default_tts_speaker="chaitra_kn_narration",
         speaker_lang_tags=("kn",),
+        podcast_hosts=(
+            PodcastHostSpec(
+                role="host_a",
+                name="Chaitra",
+                personality=PODCAST_HOST_A_PERSONALITY,
+                speaker="chaitra_kn_narration",
+            ),
+            PodcastHostSpec(
+                role="host_b",
+                name="Prajwal",
+                personality=PODCAST_HOST_B_PERSONALITY,
+                speaker="prajwal_kn_narration",
+            ),
+        ),
     ),
     LanguageSpec(
         code="ml-IN",
@@ -77,6 +170,20 @@ SUPPORTED_LANGUAGES: tuple[LanguageSpec, ...] = (
         iso_tags=("ml", "mal", "ml-in"),
         default_tts_speaker="anagha_ml_companion",
         speaker_lang_tags=("ml",),
+        podcast_hosts=(
+            PodcastHostSpec(
+                role="host_a",
+                name="Anagha",
+                personality=PODCAST_HOST_A_PERSONALITY,
+                speaker="anagha_ml_companion",
+            ),
+            PodcastHostSpec(
+                role="host_b",
+                name="Midhun",
+                personality=PODCAST_HOST_B_PERSONALITY,
+                speaker="midhun_ml_companion",
+            ),
+        ),
     ),
     LanguageSpec(
         code="mr-IN",
@@ -85,6 +192,20 @@ SUPPORTED_LANGUAGES: tuple[LanguageSpec, ...] = (
         iso_tags=("mr", "mar", "mr-in"),
         default_tts_speaker="mrunal_mr_narration",
         speaker_lang_tags=("mr",),
+        podcast_hosts=(
+            PodcastHostSpec(
+                role="host_a",
+                name="Mrunal",
+                personality=PODCAST_HOST_A_PERSONALITY,
+                speaker="mrunal_mr_narration",
+            ),
+            PodcastHostSpec(
+                role="host_b",
+                name="Soham",
+                personality=PODCAST_HOST_B_PERSONALITY,
+                speaker="soham_mr_narration",
+            ),
+        ),
     ),
     LanguageSpec(
         code="od-IN",
@@ -94,6 +215,20 @@ SUPPORTED_LANGUAGES: tuple[LanguageSpec, ...] = (
         default_tts_speaker="debasish_or_narration",
         # Bulbul v4 Flash Odia speaker IDs use 'or' while API language_code is 'od-IN'.
         speaker_lang_tags=("or",),
+        podcast_hosts=(
+            PodcastHostSpec(
+                role="host_a",
+                name="Debasish",
+                personality=PODCAST_HOST_A_PERSONALITY,
+                speaker="debasish_or_narration",
+            ),
+            PodcastHostSpec(
+                role="host_b",
+                name="Barsha",
+                personality=PODCAST_HOST_B_PERSONALITY,
+                speaker="barsha_or_stories",
+            ),
+        ),
     ),
     LanguageSpec(
         code="pa-IN",
@@ -102,6 +237,20 @@ SUPPORTED_LANGUAGES: tuple[LanguageSpec, ...] = (
         iso_tags=("pa", "pan", "pa-in", "pa-pk", "punjabi"),
         default_tts_speaker="harpreet_pa_narration",
         speaker_lang_tags=("pa",),
+        podcast_hosts=(
+            PodcastHostSpec(
+                role="host_a",
+                name="Harpreet",
+                personality=PODCAST_HOST_A_PERSONALITY,
+                speaker="harpreet_pa_narration",
+            ),
+            PodcastHostSpec(
+                role="host_b",
+                name="Anand",
+                personality=PODCAST_HOST_B_PERSONALITY,
+                speaker="anand_pa_conversation",
+            ),
+        ),
     ),
     LanguageSpec(
         code="ta-IN",
@@ -110,6 +259,20 @@ SUPPORTED_LANGUAGES: tuple[LanguageSpec, ...] = (
         iso_tags=("ta", "tam", "ta-in", "ta-lk", "ta-sg"),
         default_tts_speaker="meenakshi_ta_narration",
         speaker_lang_tags=("ta",),
+        podcast_hosts=(
+            PodcastHostSpec(
+                role="host_a",
+                name="Meenakshi",
+                personality=PODCAST_HOST_A_PERSONALITY,
+                speaker="meenakshi_ta_narration",
+            ),
+            PodcastHostSpec(
+                role="host_b",
+                name="Gokul",
+                personality=PODCAST_HOST_B_PERSONALITY,
+                speaker="gokul_ta_narration",
+            ),
+        ),
     ),
     LanguageSpec(
         code="te-IN",
@@ -118,6 +281,20 @@ SUPPORTED_LANGUAGES: tuple[LanguageSpec, ...] = (
         iso_tags=("te", "tel", "te-in"),
         default_tts_speaker="lavanya_te_narration",
         speaker_lang_tags=("te",),
+        podcast_hosts=(
+            PodcastHostSpec(
+                role="host_a",
+                name="Lavanya",
+                personality=PODCAST_HOST_A_PERSONALITY,
+                speaker="lavanya_te_narration",
+            ),
+            PodcastHostSpec(
+                role="host_b",
+                name="Raviteja",
+                personality=PODCAST_HOST_B_PERSONALITY,
+                speaker="raviteja_te_narration",
+            ),
+        ),
     ),
 )
 
@@ -494,6 +671,49 @@ def parse_speaker_overrides(raw: str | dict[str, str] | None) -> dict[str, str]:
             )
         normalized[code] = validate_tts_speaker_for_language(speaker, code)
     return normalized
+
+
+def resolve_podcast_hosts(
+    language_code: str | None,
+    *,
+    model: str = "bulbul:v4-flash",
+) -> tuple[PodcastHostSpec, PodcastHostSpec]:
+    """Return two distinct, validated native host personas for `language_code`."""
+    spec = get_language_spec(language_code)
+    host_a, host_b = spec.podcast_hosts
+    validated_a = validate_tts_speaker_for_language(
+        host_a.speaker,
+        spec.code,
+        model=model,
+    )
+    validated_b = validate_tts_speaker_for_language(
+        host_b.speaker,
+        spec.code,
+        model=model,
+    )
+    if validated_a == validated_b:
+        raise ValueError(
+            f"Podcast hosts for '{spec.code}' must use two distinct voices (got '{validated_a}')."
+        )
+    return (
+        PodcastHostSpec(
+            role=host_a.role,
+            name=host_a.name,
+            personality=host_a.personality,
+            speaker=validated_a,
+        ),
+        PodcastHostSpec(
+            role=host_b.role,
+            name=host_b.name,
+            personality=host_b.personality,
+            speaker=validated_b,
+        ),
+    )
+
+
+def get_podcast_host_pair_key(hosts: tuple[PodcastHostSpec, PodcastHostSpec]) -> str:
+    """Stable deterministic identifier for a two-host voice pairing."""
+    return f"{hosts[0].speaker}+{hosts[1].speaker}"
 
 
 def list_supported_languages_payload() -> list[dict[str, object]]:

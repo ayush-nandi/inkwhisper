@@ -5,6 +5,7 @@ from app.models.chat import (
     ChatConversation,
     ChatMessage,
 )
+from app.models.podcast import PodcastEpisode, PodcastSegment
 from app.models.reading_progress import ReadingProgress
 
 __all__ = [
@@ -13,5 +14,7 @@ __all__ = [
     "BookIndexStatus",
     "ChatConversation",
     "ChatMessage",
+    "PodcastEpisode",
+    "PodcastSegment",
     "ReadingProgress",
 ]

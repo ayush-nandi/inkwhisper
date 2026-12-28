@@ -18,6 +18,8 @@ from app.core.config import Settings, get_settings
 logger = logging.getLogger(__name__)
 
 EPUB_MEDIA_TYPE = "application/epub+zip"
+MP3_MEDIA_TYPE = "audio/mpeg"
+JSON_MEDIA_TYPE = "application/json"
 
 COVER_MEDIA_TYPES: dict[str, str] = {
     ".jpg": "image/jpeg",
@@ -96,6 +98,102 @@ def compute_recap_audio_cache_hash(
 
 def build_full_recap_audio_object_key(book_id: UUID, cache_hash: str) -> str:
     return f"books/{book_id}/recap-audio/{cache_hash}.wav"
+
+
+def compute_podcast_segment_cache_hash(
+    *,
+    episode_id: UUID,
+    segment_id: UUID,
+    text: str,
+    language_code: str,
+    speaker_id: str,
+    model: str,
+    output_format: str = "mp3",
+    part_index: int | None = None,
+) -> str:
+    """Compute a deterministic cache hash for a podcast segment or subchunk."""
+    payload: dict[str, object] = {
+        "episode_id": str(episode_id),
+        "segment_id": str(segment_id),
+        "text": text.strip(),
+        "language_code": language_code.strip(),
+        "speaker_id": speaker_id.strip(),
+        "model": model.strip(),
+        "output_format": output_format.strip().lower(),
+    }
+    if part_index is not None:
+        payload["part_index"] = part_index
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+
+
+def build_podcast_segment_audio_key(
+    book_id: UUID,
+    episode_id: UUID,
+    segment_index: int,
+    cache_hash: str,
+) -> str:
+    return (
+        f"books/{book_id}/podcasts/{episode_id}/segments/"
+        f"{segment_index:04d}/{cache_hash}.mp3"
+    )
+
+
+def build_podcast_segment_part_key(
+    book_id: UUID,
+    episode_id: UUID,
+    segment_index: int,
+    parent_hash: str,
+    part_index: int,
+    part_hash: str,
+) -> str:
+    return (
+        f"books/{book_id}/podcasts/{episode_id}/segments/"
+        f"{segment_index:04d}/{parent_hash}/part_{part_index:03d}_{part_hash}.mp3"
+    )
+
+
+def build_podcast_segment_manifest_key(
+    book_id: UUID,
+    episode_id: UUID,
+    segment_index: int,
+    parent_hash: str,
+) -> str:
+    return (
+        f"books/{book_id}/podcasts/{episode_id}/segments/"
+        f"{segment_index:04d}/{parent_hash}/manifest.json"
+    )
+
+
+def compute_podcast_episode_manifest_hash(
+    *,
+    episode_id: UUID,
+    language_code: str,
+    host_pair_key: str,
+    segments_signature: list[dict[str, object]],
+    manifest_version: str,
+) -> str:
+    """Compute a deterministic hash for a finalized episode playlist manifest."""
+    canonical = json.dumps(
+        {
+            "episode_id": str(episode_id),
+            "language_code": language_code.strip(),
+            "host_pair_key": host_pair_key.strip(),
+            "manifest_version": manifest_version.strip(),
+            "segments": segments_signature,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+
+
+def build_podcast_episode_manifest_key(
+    book_id: UUID,
+    episode_id: UUID,
+    manifest_hash: str,
+) -> str:
+    return f"books/{book_id}/podcasts/{episode_id}/final/{manifest_hash}.json"
 
 
 def compute_full_book_recap_cache_hash(
