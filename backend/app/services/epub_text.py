@@ -1,5 +1,6 @@
 import html.entities
 import io
+import logging
 import posixpath
 import re
 import xml.etree.ElementTree as ET
@@ -13,6 +14,8 @@ from app.services.epub import (
     _parse_xml_safely,
     _read_zip_member_limited,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_CHAPTER_XML_BYTES = 5 * 1024 * 1024  # 5 MiB guard per chapter XHTML file
 READABLE_MEDIA_TYPES = frozenset({"application/xhtml+xml", "text/html"})
@@ -655,19 +658,39 @@ def extract_text_up_to_cfi(epub_bytes: bytes, cfi: str) -> ExtractedEpubText:
             if not linear_flags.get(spine_idx, True):
                 continue
             entry = manifest.get(idref)
-            if entry is None or not _is_readable_story_entry(entry):
+            if entry is None:
+                logger.warning(
+                    "Skipping unresolved spine itemref missing from manifest (spine_index=%d, idref=%s)",
+                    spine_idx,
+                    idref,
+                )
+                continue
+            if not _is_readable_story_entry(entry):
                 continue
             try:
                 chapter_path = _normalize_archive_path(entry.href, base_dir=opf_dir)
                 if chapter_path not in namelist:
+                    logger.warning(
+                        "Skipping missing EPUB archive member (spine_index=%d, idref=%s, path=%s)",
+                        spine_idx,
+                        idref,
+                        chapter_path,
+                    )
                     continue
                 chapter_bytes = _read_zip_member_limited(
                     archive, chapter_path, MAX_CHAPTER_XML_BYTES
                 )
-            except InvalidEpubError:
+                chapter_root = _parse_xhtml_safely(chapter_bytes, entry.href)
+            except (InvalidEpubError, CfiResolutionError) as exc:
+                logger.warning(
+                    "Skipping unreadable EPUB chapter (spine_index=%d, idref=%s, href=%s, error=%s)",
+                    spine_idx,
+                    idref,
+                    entry.href,
+                    getattr(exc, "message", str(exc)),
+                )
                 continue
 
-            chapter_root = _parse_xhtml_safely(chapter_bytes, entry.href)
             chunks: list[str] = []
             _emit_full_element_text(chapter_root, chunks)
             normalized = _normalize_readable_text("".join(chunks))
@@ -775,28 +798,51 @@ def extract_full_book_text(epub_bytes: bytes) -> ExtractedFullBookText:
         opf_dir = posixpath.dirname(opf_path)
         sections: list[str] = []
 
-        for idref, is_linear in ordered_spine:
+        for spine_idx, (idref, is_linear) in enumerate(ordered_spine):
             if not is_linear:
                 continue
             entry = manifest.get(idref)
-            if entry is None or not _is_readable_story_entry(entry):
+            if entry is None:
+                logger.warning(
+                    "Skipping unresolved spine itemref missing from manifest (spine_index=%d, idref=%s)",
+                    spine_idx,
+                    idref,
+                )
+                continue
+            if not _is_readable_story_entry(entry):
                 continue
             try:
                 chapter_path = _normalize_archive_path(entry.href, base_dir=opf_dir)
                 if chapter_path not in namelist:
+                    logger.warning(
+                        "Skipping missing EPUB archive member (spine_index=%d, idref=%s, path=%s)",
+                        spine_idx,
+                        idref,
+                        chapter_path,
+                    )
                     continue
                 chapter_bytes = _read_zip_member_limited(
                     archive, chapter_path, MAX_CHAPTER_XML_BYTES
                 )
-            except InvalidEpubError:
+                chapter_root = _parse_xhtml_safely(chapter_bytes, entry.href)
+            except (InvalidEpubError, CfiResolutionError) as exc:
+                logger.warning(
+                    "Skipping unreadable EPUB chapter (spine_index=%d, idref=%s, href=%s, error=%s)",
+                    spine_idx,
+                    idref,
+                    entry.href,
+                    getattr(exc, "message", str(exc)),
+                )
                 continue
 
-            chapter_root = _parse_xhtml_safely(chapter_bytes, entry.href)
             chunks: list[str] = []
             _emit_full_element_text(chapter_root, chunks)
             normalized = _normalize_readable_text("".join(chunks))
             if normalized:
                 sections.append(normalized)
+
+    if not sections:
+        raise CfiResolutionError("No readable story text found in this EPUB.")
 
     combined = "\n\n".join(sections)
     return ExtractedFullBookText(
@@ -974,19 +1020,39 @@ def extract_indexed_chapters(epub_bytes: bytes) -> list[IndexedChapter]:
             if not is_linear:
                 continue
             entry = manifest.get(idref)
-            if entry is None or not _is_readable_story_entry(entry):
+            if entry is None:
+                logger.warning(
+                    "Skipping unresolved spine itemref missing from manifest (spine_index=%d, idref=%s)",
+                    spine_idx,
+                    idref,
+                )
+                continue
+            if not _is_readable_story_entry(entry):
                 continue
             try:
                 chapter_path = _normalize_archive_path(entry.href, base_dir=opf_dir)
                 if chapter_path not in namelist:
+                    logger.warning(
+                        "Skipping missing EPUB archive member (spine_index=%d, idref=%s, path=%s)",
+                        spine_idx,
+                        idref,
+                        chapter_path,
+                    )
                     continue
                 chapter_bytes = _read_zip_member_limited(
                     archive, chapter_path, MAX_CHAPTER_XML_BYTES
                 )
-            except InvalidEpubError:
+                chapter_root = _parse_xhtml_safely(chapter_bytes, entry.href)
+            except (InvalidEpubError, CfiResolutionError) as exc:
+                logger.warning(
+                    "Skipping unreadable EPUB chapter (spine_index=%d, idref=%s, href=%s, error=%s)",
+                    spine_idx,
+                    idref,
+                    entry.href,
+                    getattr(exc, "message", str(exc)),
+                )
                 continue
 
-            chapter_root = _parse_xhtml_safely(chapter_bytes, entry.href)
             chunks: list[str] = []
             _emit_full_element_text(chapter_root, chunks)
             normalized = _normalize_readable_text("".join(chunks))

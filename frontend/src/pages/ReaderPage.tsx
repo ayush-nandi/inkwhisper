@@ -1170,16 +1170,6 @@ export function ReaderPage() {
     rendition.on('keyup', handleKeyUp)
     rendition.on('selected', handleTextSelected)
 
-    epubBook.loaded.navigation
-      .then((navigation) => {
-        if (!cancelled) {
-          setTocItems(navigation.toc ?? [])
-        }
-      })
-      .catch(() => {
-        // Non-fatal: some EPUBs have empty or malformed navigation.
-      })
-
     const applyRestoredDisplayState = (
       cfi: string,
       chapter: string | null,
@@ -1287,6 +1277,88 @@ export function ReaderPage() {
           return
         }
 
+        // Handle structurally inconsistent EPUBs (e.g., spine itemref pointing to a
+        // missing manifest entry such as `idref="cover"`): mark unresolved sections
+        // non-linear in memory WITHOUT removing them from spineItems so every valid
+        // chapter keeps its exact original OPF spine index and CFI mapping.
+        const rawSpineItems =
+          ((epubBook.spine as unknown as { spineItems?: Array<{
+            index: number
+            idref?: string
+            href?: string
+            url?: string
+            linear: boolean
+            properties?: string[]
+          }> })?.spineItems) ?? []
+        const validReadableSections: typeof rawSpineItems = []
+        for (const section of rawSpineItems) {
+          const hasTarget = Boolean(section.href && section.url)
+          if (!hasTarget) {
+            if (section.linear) {
+              console.warn(
+                '[InkWhisper:epub] Skipping unresolved spine item missing from manifest',
+                { bookId: activeBookId, index: section.index, idref: section.idref },
+              )
+              section.linear = false
+            }
+            continue
+          }
+          if (section.linear) {
+            const props = Array.isArray(section.properties) ? section.properties : []
+            if (!props.includes('nav')) {
+              validReadableSections.push(section)
+            }
+          }
+        }
+
+        if (validReadableSections.length === 0) {
+          setRenderError('This EPUB has no readable chapters.')
+          return
+        }
+
+        // If the EPUB has empty navigation (e.g. blank EPUB 3 nav.xhtml), build a
+        // usable fallback Contents list from valid readable spine entries in order.
+        epubBook.loaded.navigation
+          .then((navigation) => {
+            if (cancelled) {
+              return
+            }
+            const parsedToc = navigation.toc ?? []
+            if (parsedToc.length > 0) {
+              setTocItems(parsedToc)
+              return
+            }
+            const fallbackToc: NavItem[] = validReadableSections.map(
+              (sec, orderIdx) => {
+                const rawHref = sec.href ?? ''
+                const pageMatch = rawHref.match(/page[_-]?(\d+)\.(?:x?html)$/i)
+                const label = pageMatch
+                  ? `Page ${Number(pageMatch[1]) + 1}`
+                  : `Section ${orderIdx + 1}`
+                return {
+                  id: `fallback-${sec.index}`,
+                  href: rawHref,
+                  label,
+                  subitems: [],
+                }
+              },
+            )
+            setTocItems(fallbackToc)
+          })
+          .catch(() => {
+            // Non-fatal: still show usable fallback TOC when navigation fails to parse.
+            if (!cancelled) {
+              setTocItems(
+                validReadableSections.map((sec, orderIdx) => ({
+                  id: `fallback-${sec.index}`,
+                  href: sec.href ?? '',
+                  label: `Section ${orderIdx + 1}`,
+                  subitems: [],
+                })),
+              )
+            }
+          })
+
         // Wait a frame so themes/fonts settle before the initial paginated calculation.
         await waitForLayoutSettle()
         if (cancelled) {
@@ -1299,9 +1371,31 @@ export function ReaderPage() {
             mode: 'fresh',
           })
           suppressSaveCountRef.current += 1
+          let displayed = false
           try {
-            await rendition.display()
-            await waitForLayoutSettle()
+            const maxStartAttempts = Math.min(validReadableSections.length, 5)
+            for (let i = 0; i < maxStartAttempts; i += 1) {
+              const candidate = validReadableSections[i]
+              try {
+                await rendition.display(candidate.index)
+                await waitForLayoutSettle()
+                displayed = true
+                break
+              } catch (err) {
+                console.warn(
+                  '[InkWhisper:epub] Failed to display candidate start section; trying next',
+                  {
+                    bookId: activeBookId,
+                    index: candidate.index,
+                    href: candidate.href,
+                    error: err instanceof Error ? err.message : 'unknown',
+                  },
+                )
+              }
+            }
+            if (!displayed) {
+              throw new Error('Could not display any readable chapter in this EPUB.')
+            }
           } finally {
             suppressSaveCountRef.current = Math.max(
               0,

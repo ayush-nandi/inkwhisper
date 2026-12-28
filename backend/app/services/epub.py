@@ -198,6 +198,10 @@ def _extract_language_sample(
             break
         entry = manifest_items.get(idref)
         if entry is None:
+            logger.warning(
+                "Skipping unresolved spine itemref during language detection (idref=%s)",
+                idref,
+            )
             continue
         href, media_type, _ = entry
         if media_type not in ("application/xhtml+xml", "text/html"):
@@ -205,9 +209,19 @@ def _extract_language_sample(
         try:
             member_path = _normalize_archive_path(href, base_dir=opf_dir)
             if member_path not in namelist:
+                logger.warning(
+                    "Skipping missing EPUB content file during language detection (idref=%s, path=%s)",
+                    idref,
+                    member_path,
+                )
                 continue
             raw_bytes = _read_zip_member_limited(archive, member_path, 512 * 1024)
         except (InvalidEpubError, KeyError, zipfile.BadZipFile, RuntimeError):
+            logger.warning(
+                "Skipping unreadable EPUB content file during language detection (idref=%s, href=%s)",
+                idref,
+                href,
+            )
             continue
         decoded = raw_bytes.decode("utf-8", errors="ignore")
         body_match = re.search(r"<body[^>]*>(.*?)</body>", decoded, re.DOTALL | re.IGNORECASE)
