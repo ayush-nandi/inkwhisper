@@ -1,9 +1,22 @@
-"""Multi-act conversational podcast script generation engine (Phase 11.2).
+"""Redesigned multi-act conversational podcast script generation engine.
 
-Produces structured, grounded, two-host podcast scripts in any of InkWhisper's
-11 registered languages for completed books (100% progress required).
-Reuses the existing SarvamClient, language registry, EPUB extraction, and
-PodcastEpisode / PodcastSegment models without touching TTS or audio storage.
+Inspired by Sarvam's official Podcast Generator workflow (chunked ordered
+context -> structured multi-speaker script), adapted to InkWhisper's FastAPI,
+PostgreSQL, serverless resumability, and three-preset Podcast Studio:
+
+1. Optional historical duration calibration from completed episodes (never required).
+2. Deterministic, cacheable chunk-based full-book context (`notes_cache_key`).
+3. Pre-allocated episode & per-act budgets inside a validated multi-act outline
+   (each act carries objective, key elements, depth, char budget, and turn budget).
+4. Act-by-act dialogue generation with immediate per-act validation (structure,
+   roles, language script share, continuity, and budget).
+5. Distinct JSON classifier separating valid, fenced, wrapped, repairable-syntax,
+   truncated, wrong-schema, and empty responses — syntax-only repair sends the
+   full payload (never a 600-char excerpt) and preserves Unicode/Bengali text.
+6. Evidence-based bounded reduction when an act/episode runs long (accepts useful
+   partial reductions, rejects longer/invalid candidates, recalculates remaining
+   reduction — never throws away progress or enters infinite loops).
+7. Atomic final script & segment persistence with preserved resumable drafts.
 """
 
 from __future__ import annotations
@@ -12,8 +25,8 @@ import hashlib
 import json
 import logging
 import re
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import select
@@ -54,30 +67,23 @@ from app.services.sarvam import (
 
 logger = logging.getLogger(__name__)
 
+# Bounded retry limits (prevents runaway credit usage on serverless hosts).
+MAX_OUTLINE_CORRECTION_ATTEMPTS = 2
+MAX_DIALOGUE_CORRECTION_ATTEMPTS = 2
+MAX_LENGTH_CORRECTION_ATTEMPTS = 2
+MAX_SYNTAX_REPAIR_ATTEMPTS = 1
+MAX_REDUCTION_ATTEMPTS_PER_ACT = 2
+
+OUTLINE_MAX_TOKENS = 4096
+DIALOGUE_MAX_TOKENS = 4096
+# Bound full invalid JSON sent to syntax-only repair (never truncating to 600 chars).
+MAX_SYNTAX_REPAIR_INPUT_CHARS = 12000
+
+ACT_SUMMARY_SAFE_MAX_CHARS = ACT_SUMMARY_MAX_CHARS - 100
+ACT_TITLE_SAFE_MAX_CHARS = 120
+
 _FENCE_BLOCK_RE = re.compile(r"```[^\r\n]*\r?\n?(.*?)\r?\n?```", re.DOTALL)
 _ZERO_WIDTH_CHARS = "\u200b\u200c\u200d\u200e\u200f\u2060\ufeff"
-# Maximum bounded outline regenerations after the initial attempt.
-MAX_OUTLINE_CORRECTION_ATTEMPTS = 2
-# Generous output budget for the small outline payload; the previous 2048 cap
-# could truncate a verbose response before the closing JSON brace.
-OUTLINE_MAX_TOKENS = 4096
-_SAFE_EXCERPT_LIMIT = 300
-# Maximum targeted single-act shortening/expansion calls when total script
-# length falls outside a preset's character bounds.
-MAX_LENGTH_CORRECTION_ATTEMPTS = 2
-# Maximum bounded outline corrections when one or more act summaries exceed the
-# schema limit. Corrections rewrite summaries only and never regenerate dialogue.
-MAX_SUMMARY_CORRECTION_ATTEMPTS = 2
-# Maximum bounded act-dialogue regenerations after the initial attempt. Each
-# correction retries only the failed act; already-valid acts are never re-requested.
-MAX_DIALOGUE_CORRECTION_ATTEMPTS = 2
-# Per-act output cap before a repair attempt may raise it toward the client ceiling.
-DIALOGUE_MAX_TOKENS = 4096
-
-# Prompt target for act summaries: comfortably below the 1000-char schema limit.
-ACT_SUMMARY_SAFE_MAX_CHARS = ACT_SUMMARY_MAX_CHARS - 100
-# Prompt target for act titles; the hard schema limit remains 255.
-ACT_TITLE_SAFE_MAX_CHARS = 120
 
 # Script range checks by language code (mirrors languages.py Unicode blocks).
 _EXPECTED_SCRIPT_RANGES: dict[str, tuple[int, int]] = {
@@ -93,10 +99,9 @@ _EXPECTED_SCRIPT_RANGES: dict[str, tuple[int, int]] = {
     "ml-IN": (0x0D00, 0x0D7F),
 }
 
-# PROVISIONAL approximate spoken characters per minute for duration estimation
-# and coarse length guards only. These are uncalibrated heuristics pending real
-# Bulbul v4 Flash synthesized MP3 measurements in Phase 11.3; never expose
-# estimated duration as actual audio duration (PodcastEpisode.duration_seconds).
+# PROVISIONAL approximate spoken characters per minute per language.
+# Calibrated dynamically via `calibrate_chars_per_minute()` when ready episodes
+# exist for the same (language_code, host_pair_key).
 _ESTIMATED_CHARS_PER_MINUTE: dict[str, float] = {
     "en-IN": 820.0,
     "hi-IN": 640.0,
@@ -110,6 +115,18 @@ _ESTIMATED_CHARS_PER_MINUTE: dict[str, float] = {
     "ta-IN": 560.0,
     "te-IN": 580.0,
 }
+
+JsonClassificationKind = Literal[
+    "valid",
+    "fenced",
+    "wrapped",
+    "repairable_syntax",
+    "truncated",
+    "malformed",
+    "empty",
+]
+
+DRAFT_VERSION = 2
 
 
 class PodcastScriptError(Exception):
@@ -143,12 +160,13 @@ class DurationPresetSpec:
     turns_per_act_max: int
     min_total_turns: int
     max_total_turns: int
-    # Language-neutral minimum & maximum ratio against estimated chars/min
-    # (converted to exact chars per language via spec helper methods).
+    # Guard ratios against (calibrated or provisional) chars/minute.
     min_target_minutes_guard: float
     max_target_minutes_guard: float
     depth_guidance: str
     act_blueprints: tuple[str, ...]
+    # Relative weight of each act's character share (sums automatically normalized).
+    act_weights: tuple[float, ...]
 
 
 DURATION_PRESETS: dict[DurationPreset, DurationPresetSpec] = {
@@ -165,7 +183,7 @@ DURATION_PRESETS: dict[DurationPreset, DurationPresetSpec] = {
         min_target_minutes_guard=3.5,
         max_target_minutes_guard=10.0,
         depth_guidance=(
-            "Tight, lively literary conversation. Focus on the central premise, "
+            "Crisp, lively two-host literary conversation. Focus on the central premise, "
             "one defining conflict or relationship, the ending's emotional punch, "
             "and one memorable takeaway."
         ),
@@ -173,6 +191,7 @@ DURATION_PRESETS: dict[DurationPreset, DurationPresetSpec] = {
             "Opening hook, premise, and central tension",
             "Key turning point, ending, and final takeaway",
         ),
+        act_weights=(1.0, 1.0),
     ),
     "medium": DurationPresetSpec(
         preset="medium",
@@ -187,7 +206,7 @@ DURATION_PRESETS: dict[DurationPreset, DurationPresetSpec] = {
         min_target_minutes_guard=7.5,
         max_target_minutes_guard=18.0,
         depth_guidance=(
-            "Balanced deep-dive conversation. Explore character motivations, "
+            "Balanced three-act literary deep dive. Explore character motivations, "
             "key turning points, differing interpretations between the two hosts, "
             "recurring motifs/symbolism, and how the ending lands."
         ),
@@ -196,6 +215,7 @@ DURATION_PRESETS: dict[DurationPreset, DurationPresetSpec] = {
             "Major turning points, motivations, and conflicting interpretations",
             "Climax, ending, central themes, and lasting impression",
         ),
+        act_weights=(0.95, 1.1, 0.95),
     ),
     "long": DurationPresetSpec(
         preset="long",
@@ -210,7 +230,7 @@ DURATION_PRESETS: dict[DurationPreset, DurationPresetSpec] = {
         min_target_minutes_guard=15.0,
         max_target_minutes_guard=35.0,
         depth_guidance=(
-            "Rich, unhurried literary deep dive. Unpack early vs. late character "
+            "Rich, unhurried five-act literary deep dive. Unpack early vs. late character "
             "transformations, subplots, symbolism, narrative craft, moral ambiguities, "
             "alternate readings, respectful host disagreements, and why the book lingers."
         ),
@@ -221,8 +241,37 @@ DURATION_PRESETS: dict[DurationPreset, DurationPresetSpec] = {
             "Climax, twists, and how the ending resolves the arc",
             "Themes, symbolism, literary craft, critique, and legacy",
         ),
+        act_weights=(0.9, 1.0, 1.05, 1.1, 0.95),
     ),
 }
+
+
+@dataclass(frozen=True)
+class EpisodeOutlineAct:
+    act_index: int
+    title: str
+    summary: str
+    objective: str = ""
+    key_elements: tuple[str, ...] = field(default_factory=tuple)
+    depth: str = ""
+    target_chars_min: int = 0
+    target_chars_max: int = 0
+    target_turns_min: int = 0
+    target_turns_max: int = 0
+
+
+@dataclass(frozen=True)
+class EpisodeOutline:
+    title: str
+    description: str
+    acts: list[EpisodeOutlineAct]
+
+
+@dataclass(frozen=True)
+class ParsedJsonClassification:
+    kind: JsonClassificationKind
+    data: Any | None = None
+    reason: str = ""
 
 
 def get_duration_preset_spec(preset: str) -> DurationPresetSpec:
@@ -235,12 +284,60 @@ def get_duration_preset_spec(preset: str) -> DurationPresetSpec:
     return DURATION_PRESETS[normalized]  # type: ignore[index]
 
 
+def calibrate_chars_per_minute(
+    db: Session | None,
+    *,
+    language_code: str,
+    host_pair_key: str | None = None,
+) -> float:
+    """Estimate spoken chars/min, optionally calibrated from ready episodes.
+
+    Uses bounded historical ratios (`0.7x–1.35x` baseline) and never blocks
+    generation if no completed episodes exist yet.
+    """
+    baseline = _ESTIMATED_CHARS_PER_MINUTE.get(language_code, 640.0)
+    if db is None:
+        return baseline
+
+    stmt = select(PodcastEpisode).where(
+        PodcastEpisode.status == "ready",
+        PodcastEpisode.language_code == language_code,
+        PodcastEpisode.duration_seconds.is_not(None),
+        PodcastEpisode.duration_seconds > 30.0,
+        PodcastEpisode.script_json.is_not(None),
+    )
+    if host_pair_key:
+        stmt = stmt.where(PodcastEpisode.host_pair_key == host_pair_key)
+
+    ratios: list[float] = []
+    for ep in db.scalars(stmt.limit(12)).all():
+        try:
+            parsed = json.loads(ep.script_json or "{}")
+            total_chars = int(parsed.get("total_chars") or 0)
+        except (TypeError, ValueError):
+            continue
+        actual_minutes = float(ep.duration_seconds or 0.0) / 60.0
+        if total_chars > 0 and actual_minutes > 0.5:
+            measured_cpm = total_chars / actual_minutes
+            # Ignore extreme outliers.
+            if baseline * 0.5 <= measured_cpm <= baseline * 1.8:
+                ratios.append(measured_cpm)
+
+    if not ratios:
+        return baseline
+
+    avg_cpm = sum(ratios) / len(ratios)
+    return round(min(baseline * 1.35, max(baseline * 0.7, avg_cpm)), 1)
+
+
 def get_target_char_bounds(
     preset_spec: DurationPresetSpec,
     language_code: str,
+    *,
+    chars_per_minute: float | None = None,
 ) -> tuple[int, int]:
-    """Return `(min_chars, max_chars)` adjusted for the target language's script density."""
-    cpm = _ESTIMATED_CHARS_PER_MINUTE.get(language_code, 640.0)
+    """Return `(min_chars, max_chars)` adjusted for the target language's speaking speed."""
+    cpm = chars_per_minute or _ESTIMATED_CHARS_PER_MINUTE.get(language_code, 640.0)
     return (
         int(round(cpm * preset_spec.min_target_minutes_guard)),
         int(round(cpm * preset_spec.max_target_minutes_guard)),
@@ -250,173 +347,265 @@ def get_target_char_bounds(
 def get_target_chars_per_act(
     preset_spec: DurationPresetSpec,
     language_code: str,
+    *,
+    chars_per_minute: float | None = None,
 ) -> tuple[int, int]:
     """Return prompt target `(low_chars, high_chars)` for a single act."""
-    cpm = _ESTIMATED_CHARS_PER_MINUTE.get(language_code, 640.0)
+    cpm = chars_per_minute or _ESTIMATED_CHARS_PER_MINUTE.get(language_code, 640.0)
     low = int(round((cpm * preset_spec.target_minutes_min) / preset_spec.act_count))
     high = int(round((cpm * preset_spec.target_minutes_max) / preset_spec.act_count))
     return low, high
 
 
-def estimate_duration_seconds(total_chars: int, language_code: str) -> float:
-    """Return a PROVISIONAL runtime estimate from character count.
+def allocate_act_budgets(
+    preset_spec: DurationPresetSpec,
+    language_code: str,
+    *,
+    chars_per_minute: float | None = None,
+) -> list[tuple[int, int]]:
+    """Pre-allocate weighted `(target_min, target_max)` budgets per act.
 
-    Distinct from actual synthesized audio duration stored on
-    `PodcastEpisode.duration_seconds`; calibrate in Phase 11.3 using real MP3 output.
+    Target maxima intentionally sum to ~92% of the episode hard maximum so
+    naturally written acts land inside bounds on the first pass instead of
+    requiring post-generation shortening.
     """
-    cpm = _ESTIMATED_CHARS_PER_MINUTE.get(language_code, 640.0)
+    min_total, max_total = get_target_char_bounds(
+        preset_spec,
+        language_code,
+        chars_per_minute=chars_per_minute,
+    )
+    safe_target_min = int(round(min_total * 1.12))
+    safe_target_max = int(round(max_total * 0.90))
+    if safe_target_max <= safe_target_min:
+        safe_target_min, safe_target_max = min_total, max_total
+
+    weights = preset_spec.act_weights
+    if len(weights) != preset_spec.act_count:
+        weights = tuple(1.0 for _ in range(preset_spec.act_count))
+    total_w = sum(weights)
+
+    allocations: list[tuple[int, int]] = []
+    for w in weights:
+        share = w / total_w
+        allocations.append(
+            (
+                max(100, int(round(safe_target_min * share))),
+                max(200, int(round(safe_target_max * share))),
+            )
+        )
+    return allocations
+
+
+def estimate_duration_seconds(
+    total_chars: int,
+    language_code: str,
+    *,
+    chars_per_minute: float | None = None,
+) -> float:
+    """Return a runtime estimate from character count (distinct from real audio duration)."""
+    cpm = chars_per_minute or _ESTIMATED_CHARS_PER_MINUTE.get(language_code, 640.0)
     if total_chars <= 0 or cpm <= 0:
         return 0.0
     return round((total_chars / cpm) * 60.0, 1)
 
 
+# ---------------------------------------------------------------------------
+# Robust JSON classification & syntax-only repair (Unicode/Bengali safe)
+# ---------------------------------------------------------------------------
+
+
 def _normalize_llm_json_text(raw_text: str) -> str:
     text = (raw_text or "").replace("\ufeff", "")
-    text = "".join(char for char in text if char not in _ZERO_WIDTH_CHARS)
-    return text.strip()
+    return "".join(ch for ch in text if ch not in _ZERO_WIDTH_CHARS).strip()
 
 
-def _safe_json_loads(candidate: str) -> object:
+def _safe_json_loads(candidate: str) -> Any | None:
     try:
         return json.loads(candidate)
     except (TypeError, ValueError):
         return None
 
 
-def _iter_top_level_container_spans(
-    text: str,
-    open_char: str,
-    close_char: str,
-) -> list[tuple[int, int]]:
-    """Return spans of balanced top-level containers, ignoring nested ones."""
+def _iter_balanced_spans(text: str, open_ch: str = "{", close_ch: str = "}") -> list[tuple[int, int]]:
+    """Find top-level balanced `{...}` or `[...]` spans ignoring chars inside JSON strings."""
     spans: list[tuple[int, int]] = []
     depth = 0
-    start = -1
     in_string = False
     escaped = False
-    for idx, char in enumerate(text):
+    start_idx = -1
+
+    for idx, ch in enumerate(text):
         if in_string:
             if escaped:
                 escaped = False
-            elif char == "\\":
+            elif ch == "\\":
                 escaped = True
-            elif char == '"':
+            elif ch == '"':
                 in_string = False
             continue
-        if char == '"':
+        if ch == '"':
             in_string = True
-        elif char == open_char:
+            continue
+        if ch == open_ch:
             if depth == 0:
-                start = idx
+                start_idx = idx
             depth += 1
-        elif char == close_char:
-            if depth > 0:
-                depth -= 1
-                if depth == 0 and start != -1:
-                    spans.append((start, idx + 1))
-                    start = -1
+        elif ch == close_ch and depth > 0:
+            depth -= 1
+            if depth == 0 and start_idx != -1:
+                spans.append((start_idx, idx + 1))
+                start_idx = -1
     return spans
 
 
-def _safe_response_excerpt(raw_text: str, limit: int = _SAFE_EXCERPT_LIMIT) -> str:
-    collapsed = " ".join((raw_text or "").split())
-    if len(collapsed) > limit:
-        return f"{collapsed[:limit]}..."
-    return collapsed
+def _has_unclosed_json_container(text: str) -> bool:
+    """Detect truncated JSON where braces/brackets/strings were never closed."""
+    depth = 0
+    in_string = False
+    escaped = False
+    saw_open = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            continue
+        if ch in "{[":
+            saw_open = True
+            depth += 1
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+    return saw_open and (depth > 0 or in_string)
 
 
-def _extract_json_object(
-    raw_text: str,
+def classify_json_response(raw_text: str) -> ParsedJsonClassification:
+    """Classify an LLM response cleanly without destructive regex rewrites."""
+    cleaned = _normalize_llm_json_text(raw_text)
+    if not cleaned:
+        return ParsedJsonClassification(kind="empty", reason="Empty LLM response.")
+
+    # 1. Valid direct JSON.
+    direct = _safe_json_loads(cleaned)
+    if direct is not None:
+        return ParsedJsonClassification(kind="valid", data=direct)
+
+    # 2. Markdown code fence(s).
+    for block in _FENCE_BLOCK_RE.findall(cleaned):
+        inner = block.strip()
+        parsed_block = _safe_json_loads(inner)
+        if parsed_block is not None:
+            return ParsedJsonClassification(kind="fenced", data=parsed_block)
+
+    # 3. Balanced top-level JSON object surrounded by prose (pick largest valid dict).
+    object_spans = _iter_balanced_spans(cleaned, "{", "}")
+    valid_objects: list[tuple[int, dict[str, Any]]] = []
+    for start, end in object_spans:
+        parsed_obj = _safe_json_loads(cleaned[start:end])
+        if isinstance(parsed_obj, dict):
+            valid_objects.append((end - start, parsed_obj))
+    if valid_objects:
+        # Prefer the largest valid object so tiny example objects in prose are skipped.
+        valid_objects.sort(key=lambda pair: pair[0], reverse=True)
+        return ParsedJsonClassification(kind="wrapped", data=valid_objects[0][1])
+
+    # 3b. Only when the response starts with prose (not a JSON root object) and
+    # contains a stray unmatched prose brace (e.g. `Here is the {plan: {"turns": [...]}`),
+    # recover a valid complete object that looks like a real payload (not an inner turn).
+    if "{" in cleaned and not cleaned.startswith("{") and not cleaned.startswith("["):
+        _ROOT_KEYS = {"turns", "acts", "title", "description", "summaries"}
+        nested_valid: list[tuple[int, dict[str, Any]]] = []
+        decoder = json.JSONDecoder()
+        for pos, ch in enumerate(cleaned):
+            if ch != "{":
+                continue
+            try:
+                obj, end_pos = decoder.raw_decode(cleaned, pos)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and (_ROOT_KEYS & set(obj.keys())):
+                nested_valid.append((end_pos - pos, obj))
+        if nested_valid:
+            nested_valid.sort(key=lambda pair: pair[0], reverse=True)
+            return ParsedJsonClassification(kind="wrapped", data=nested_valid[0][1])
+
+    # 4. Balanced span exists, but JSON syntax inside it is invalid -> repairable.
+    if object_spans:
+        return ParsedJsonClassification(
+            kind="repairable_syntax",
+            reason="Balanced JSON object contains syntax errors (e.g., quotes, newlines, or trailing commas).",
+        )
+
+    # 5. Unclosed container or string -> truncated (never treat as syntax-repairable!).
+    if _has_unclosed_json_container(cleaned):
+        return ParsedJsonClassification(
+            kind="truncated",
+            reason="LLM response appears truncated before closing JSON delimiters.",
+        )
+
+    # 6. Non-empty response with no JSON structure at all.
+    return ParsedJsonClassification(
+        kind="malformed",
+        reason="Malformed JSON response with no complete JSON object.",
+    )
+
+
+def _extract_json_object(raw_text: str, *, context_label: str) -> dict[str, Any]:
+    classified = classify_json_response(raw_text)
+    if classified.kind == "empty":
+        raise PodcastScriptValidationError(f"Empty LLM response while generating {context_label}.")
+    if classified.kind == "truncated":
+        raise PodcastScriptValidationError(
+            f"Malformed JSON (truncated response) while generating {context_label}."
+        )
+    if classified.kind == "repairable_syntax":
+        raise PodcastScriptValidationError(
+            f"Malformed JSON syntax while generating {context_label}."
+        )
+    if classified.kind == "malformed":
+        raise PodcastScriptValidationError(
+            f"Malformed JSON response (no complete JSON object) while generating {context_label}."
+        )
+    if not isinstance(classified.data, dict):
+        raise PodcastScriptValidationError(
+            f"Malformed JSON returned while generating {context_label}."
+        )
+    return classified.data
+
+
+def _repair_json_syntax(
+    sarvam_client: SarvamClient,
     *,
+    raw_invalid: str,
     context_label: str,
-    validator: Any | None = None,
+    schema_hint: str,
 ) -> dict[str, Any]:
-    """Parse a JSON object from LLM text.
-
-    Accepts raw JSON, surrounding whitespace/prose, and Markdown fenced blocks.
-    Only complete, syntactically valid JSON objects are returned. A valid JSON
-    non-object (e.g. an array) is rejected rather than unwrapped, and truncated
-    output is never repaired by blindly slicing braces.
-    """
-
-    def accepts(value: object) -> bool:
-        return isinstance(value, dict) and (validator is None or validator(value))
-
-    cleaned = _normalize_llm_json_text(raw_text)
-    if not cleaned:
+    """Ask Sarvam to fix JSON syntax only, sending the full payload (up to 12k chars)."""
+    bounded_raw = _normalize_llm_json_text(raw_invalid)
+    if len(bounded_raw) > MAX_SYNTAX_REPAIR_INPUT_CHARS:
         raise PodcastScriptValidationError(
-            f"Empty LLM response while generating {context_label}."
+            f"Invalid JSON for {context_label} exceeds safe syntax-repair limit."
         )
-
-    whole = _safe_json_loads(cleaned)
-    if accepts(whole):
-        return whole  # type: ignore[return-value]
-
-    block_errors: list[str] = []
-    for block in _FENCE_BLOCK_RE.findall(cleaned):
-        value = _safe_json_loads(block.strip())
-        if accepts(value):
-            return value  # type: ignore[return-value]
-        if isinstance(value, dict):
-            block_errors.append("fenced JSON object did not match the expected schema")
-        elif value is not None:
-            block_errors.append("fenced block is not a JSON object")
-
-    candidate_errors: list[str] = []
-    for start, end in _iter_top_level_container_spans(cleaned, "{", "}"):
-        value = _safe_json_loads(cleaned[start:end])
-        if accepts(value):
-            return value  # type: ignore[return-value]
-        if isinstance(value, dict):
-            candidate_errors.append("JSON object did not match the expected schema")
-
-    if whole is not None and not isinstance(whole, dict):
-        raise PodcastScriptValidationError(
-            f"Malformed JSON returned while generating {context_label}: "
-            f"expected a JSON object, got {type(whole).__name__}."
-        )
-    if block_errors and not candidate_errors:
-        raise PodcastScriptValidationError(
-            f"Malformed JSON returned while generating {context_label}: "
-            f"{block_errors[0]}."
-        )
-    if candidate_errors:
-        raise PodcastScriptValidationError(
-            f"Malformed JSON returned while generating {context_label}: "
-            f"{candidate_errors[0]}."
-        )
-    logger.warning(
-        "LLM JSON extraction failed (context=%s, chars=%d, fenced_blocks=%d, "
-        "top_level_objects=%d, excerpt=%r)",
-        context_label,
-        len(cleaned),
-        len(_FENCE_BLOCK_RE.findall(cleaned)),
-        len(_iter_top_level_container_spans(cleaned, "{", "}")),
-        _safe_response_excerpt(cleaned),
+    system_prompt = (
+        "You are a strict JSON syntax fixer.\n"
+        "Fix ONLY JSON syntax errors (unescaped quotes, literal newlines inside strings, "
+        "trailing commas, or missing commas).\n"
+        "Do NOT rewrite, shorten, delete, translate, or alter ANY wording or Unicode characters.\n"
+        f"Return ONLY valid JSON matching:\n{schema_hint}\n"
+        "No prose, no Markdown fences, no comments."
     )
-    raise PodcastScriptValidationError(
-        f"Malformed JSON returned while generating {context_label}: "
-        "no complete JSON object found (response may be truncated)."
+    user_content = f"<invalid_json>\n{bounded_raw}\n</invalid_json>"
+    repaired_raw = sarvam_client.run_text_completion(
+        system_prompt=system_prompt,
+        user_content=user_content,
+        max_tokens=min(sarvam_client.max_tokens, DIALOGUE_MAX_TOKENS),
     )
-
-
-def _extract_json_array(raw_text: str, *, context_label: str) -> list[Any] | None:
-    """Extract a complete JSON array, tolerating fences and surrounding prose."""
-    cleaned = _normalize_llm_json_text(raw_text)
-    if not cleaned:
-        return None
-    whole = _safe_json_loads(cleaned)
-    if isinstance(whole, list):
-        return whole
-    for block in _FENCE_BLOCK_RE.findall(cleaned):
-        value = _safe_json_loads(block.strip())
-        if isinstance(value, list):
-            return value
-    for start, end in _iter_top_level_container_spans(cleaned, "[", "]"):
-        value = _safe_json_loads(cleaned[start:end])
-        if isinstance(value, list):
-            return value
-    return None
+    return _extract_json_object(repaired_raw, context_label=f"{context_label} (syntax repair)")
 
 
 def _clean_str(value: object) -> str:
@@ -439,6 +628,15 @@ def _script_ratio(text: str, language_code: str) -> float:
     latin = sum(1 for ch in text if ("A" <= ch <= "Z") or ("a" <= ch <= "z"))
     total = target + latin
     return (target / total) if total else 0.0
+
+
+def _act_dialogue_char_count(turns: list[dict[str, str | None]]) -> int:
+    return len(" ".join((t.get("text") or "").strip() for t in turns))
+
+
+# ---------------------------------------------------------------------------
+# Eligibility & full-book chunked context preparation (cacheable)
+# ---------------------------------------------------------------------------
 
 
 def assert_podcast_eligible(
@@ -489,6 +687,24 @@ def _extract_book_text_str(raw: str | ExtractedFullBookText) -> str:
     return candidate
 
 
+def _compute_notes_cache_key(
+    *,
+    book_id: UUID,
+    source_text: str,
+    response_language: str,
+    model_hint: str = "sarvam-105b",
+) -> str:
+    h = hashlib.sha256()
+    h.update(str(book_id).encode("utf-8"))
+    h.update(b"\0")
+    h.update(response_language.encode("utf-8"))
+    h.update(b"\0")
+    h.update(model_hint.encode("utf-8"))
+    h.update(b"\0")
+    h.update(source_text.encode("utf-8"))
+    return f"brief-v2:{h.hexdigest()[:40]}"
+
+
 def generate_book_brief(
     sarvam_client: SarvamClient,
     *,
@@ -497,7 +713,7 @@ def generate_book_brief(
     author: str | None = None,
     response_language: str = "en-IN",
 ) -> str:
-    """Summarize full-book text into ordered, grounded podcast source notes."""
+    """Summarize full-book text in order into a grounded, structured context brief."""
     source_text = _extract_book_text_str(text)
     chunks = split_text_into_chunks(source_text, sarvam_client.chunk_char_limit)
     if not chunks:
@@ -527,8 +743,9 @@ def generate_book_brief(
             "<book_excerpt>\n"
             f"{chunks[zero_index]}\n"
             "</book_excerpt>\n\n"
-            "Extract key plot events, character arcs, relationships, symbols/motifs, "
-            "and ending details strictly present in this section."
+            "Extract ordered notes strictly present in this section: "
+            "key plot events, chronology, characters & relationships, turning points, "
+            "recurring themes/symbols, and ending details."
         )
         summary = sarvam_client.run_text_completion(
             system_prompt=chunk_prompt,
@@ -560,8 +777,8 @@ def generate_book_brief(
                 "<section_summaries>\n"
                 f"{groups[zero_index]}\n"
                 "</section_summaries>\n\n"
-                "Condense these ordered notes without losing major twists, character motivations, "
-                "recurring symbols, or ending details."
+                "Condense these ordered notes without losing chronology, major twists, "
+                "character relationships, motivations, recurring symbols, or ending details."
             )
             return sarvam_client.run_text_completion(
                 system_prompt=chunk_prompt,
@@ -579,132 +796,81 @@ def generate_book_brief(
     return combined
 
 
-@dataclass(frozen=True)
-class EpisodeOutlineAct:
-    act_index: int
-    title: str
-    summary: str
-
-
-@dataclass(frozen=True)
-class EpisodeOutline:
-    title: str
-    description: str
-    acts: list[EpisodeOutlineAct]
-
-
-def _parse_outline_json(
-    raw_text: str,
-    preset_spec: DurationPresetSpec,
-    *,
-    context_label: str = "episode outline",
-) -> EpisodeOutline:
-    cleaned = _normalize_llm_json_text(raw_text)
-    if not cleaned:
-        raise PodcastScriptValidationError(
-            f"Empty LLM response while generating {context_label}."
-        )
-
-    schema_errors: list[str] = []
-
-    def consider(candidate: object) -> EpisodeOutline | None:
-        if not isinstance(candidate, dict):
-            schema_errors.append(f"expected a JSON object, got {type(candidate).__name__}")
-            return None
-        try:
-            return _validate_outline_payload(candidate, preset_spec)
-        except PodcastScriptValidationError as exc:
-            schema_errors.append(str(exc))
-            return None
-
-    try:
-        whole = json.loads(cleaned)
-        whole_is_json = True
-    except (TypeError, ValueError):
-        whole = None
-        whole_is_json = False
-
-    if whole_is_json:
-        # Valid JSON with the wrong shape: do not unwrap nested objects.
-        outline = consider(whole)
-        if outline is not None:
-            return outline
-        raise PodcastScriptValidationError(
-            f"Malformed JSON returned while generating {context_label}: {schema_errors[0]}"
-        )
-
-    for block in _FENCE_BLOCK_RE.findall(cleaned):
-        outline = consider(_safe_json_loads(block.strip()))
-        if outline is not None:
-            return outline
-
-    for start, end in _iter_top_level_container_spans(cleaned, "{", "}"):
-        outline = consider(_safe_json_loads(cleaned[start:end]))
-        if outline is not None:
-            return outline
-
-    if schema_errors:
-        raise PodcastScriptValidationError(
-            f"Malformed JSON returned while generating {context_label}: {schema_errors[0]}"
-        )
-    logger.warning(
-        "LLM JSON extraction failed (context=%s, chars=%d, fenced_blocks=%d, "
-        "top_level_objects=%d, excerpt=%r)",
-        context_label,
-        len(cleaned),
-        len(_FENCE_BLOCK_RE.findall(cleaned)),
-        len(_iter_top_level_container_spans(cleaned, "{", "}")),
-        _safe_response_excerpt(cleaned),
-    )
-    raise PodcastScriptValidationError(
-        f"Malformed JSON returned while generating {context_label}: "
-        "no complete JSON object found (response may be truncated)."
-    )
+# ---------------------------------------------------------------------------
+# Structured multi-act outline generation (pre-allocated budgets)
+# ---------------------------------------------------------------------------
 
 
 def _validate_outline_payload(
     parsed: dict[str, Any],
     preset_spec: DurationPresetSpec,
+    language_code: str,
+    *,
+    chars_per_minute: float | None = None,
 ) -> EpisodeOutline:
     ep_title = _clean_str(parsed.get("title"))
     ep_desc = _clean_str(parsed.get("description"))
+    raw_acts = parsed.get("acts")
     if not ep_title or not ep_desc:
         raise PodcastScriptValidationError("Episode outline is missing title or description.")
     if len(ep_title) > 500:
-        raise PodcastScriptValidationError(
-            f"Episode outline title is {len(ep_title)} characters; the schema limit is 500."
-        )
+        raise PodcastScriptValidationError(f"Episode title exceeds 500 chars ({len(ep_title)}).")
     if len(ep_desc) > 1500:
         raise PodcastScriptValidationError(
-            f"Episode outline description is {len(ep_desc)} characters; "
-            f"the schema limit is 1500."
+            f"Episode description exceeds 1500 chars ({len(ep_desc)})."
         )
-
-    raw_acts = parsed.get("acts")
     if not isinstance(raw_acts, list) or len(raw_acts) != preset_spec.act_count:
         raise PodcastScriptValidationError(
             f"Expected exactly {preset_spec.act_count} acts for '{preset_spec.preset}' preset, "
             f"got {len(raw_acts) if isinstance(raw_acts, list) else 0}."
         )
 
+    budgets = allocate_act_budgets(
+        preset_spec,
+        language_code,
+        chars_per_minute=chars_per_minute,
+    )
     acts: list[EpisodeOutlineAct] = []
     for idx, item in enumerate(raw_acts):
         if not isinstance(item, dict):
             raise PodcastScriptValidationError(f"Act {idx + 1} in outline is not an object.")
-        raw_title = item.get("title")
-        raw_summary = item.get("summary")
-        if not isinstance(raw_title, str) or not isinstance(raw_summary, str):
-            raise PodcastScriptValidationError(
-                f"Act {idx + 1} in outline must have string 'title' and 'summary' values."
-            )
-        act_title = _clean_str(raw_title)
-        act_summary = _clean_str(raw_summary)
+        act_title = _clean_str(item.get("title"))
+        act_summary = _clean_str(item.get("summary"))
         if not act_title or not act_summary:
             raise PodcastScriptValidationError(
                 f"Act {idx + 1} in outline is missing title or summary."
             )
-        acts.append(EpisodeOutlineAct(act_index=idx, title=act_title, summary=act_summary))
-
+        if len(act_title) > ACT_TITLE_MAX_CHARS:
+            raise PodcastScriptValidationError(
+                f"Act {idx + 1} title exceeds {ACT_TITLE_MAX_CHARS} chars ({len(act_title)})."
+            )
+        if len(act_summary) > ACT_SUMMARY_MAX_CHARS:
+            raise PodcastScriptValidationError(
+                f"Act {idx + 1} summary exceeds {ACT_SUMMARY_MAX_CHARS} chars ({len(act_summary)})."
+            )
+        raw_elements = item.get("key_elements")
+        elements = (
+            tuple(_clean_str(el)[:120] for el in raw_elements if _clean_str(el))[:8]
+            if isinstance(raw_elements, list)
+            else ()
+        )
+        objective = _clean_str(item.get("objective"))[:400]
+        depth = _clean_str(item.get("depth"))[:200] or preset_spec.depth_guidance[:200]
+        c_min, c_max = budgets[idx]
+        acts.append(
+            EpisodeOutlineAct(
+                act_index=idx,
+                title=act_title,
+                summary=act_summary,
+                objective=objective,
+                key_elements=elements,
+                depth=depth,
+                target_chars_min=c_min,
+                target_chars_max=c_max,
+                target_turns_min=preset_spec.turns_per_act_min,
+                target_turns_max=preset_spec.turns_per_act_max,
+            )
+        )
     return EpisodeOutline(title=ep_title, description=ep_desc, acts=acts)
 
 
@@ -717,20 +883,37 @@ def generate_episode_outline(
     duration_preset: DurationPreset,
     language_code: str,
     hosts: tuple[PodcastHostSpec, PodcastHostSpec],
+    chars_per_minute: float | None = None,
     correction_feedback: str | None = None,
-    max_tokens: int | None = None,
+    max_tokens_override: int | None = None,
 ) -> EpisodeOutline:
-    """Generate episode metadata and a preset-matched multi-act outline."""
+    """Generate episode metadata and a preset-matched outline with per-act budgets."""
     preset_spec = get_duration_preset_spec(duration_preset)
     spec = get_language_spec(language_code)
     lang_directive = build_response_language_instruction(spec.code)
     host_a, host_b = hosts
-    min_total_chars, max_total_chars = get_target_char_bounds(preset_spec, spec.code)
+    min_total, max_total = get_target_char_bounds(
+        preset_spec,
+        spec.code,
+        chars_per_minute=chars_per_minute,
+    )
+    budgets = allocate_act_budgets(
+        preset_spec,
+        spec.code,
+        chars_per_minute=chars_per_minute,
+    )
 
     blueprint_lines = "\n".join(
-        f"  {idx + 1}. {desc}" for idx, desc in enumerate(preset_spec.act_blueprints)
+        f"  {idx + 1}. {desc} (dialogue budget: ~{budgets[idx][0]}–{budgets[idx][1]} chars, "
+        f"{preset_spec.turns_per_act_min}–{preset_spec.turns_per_act_max} turns)"
+        for idx, desc in enumerate(preset_spec.act_blueprints)
     )
     author_line = f"\nAuthor: {book_author}" if book_author else ""
+    feedback_block = (
+        f"\nCORRECTION REQUIRED FROM PREVIOUS ATTEMPT:\n{correction_feedback}\n"
+        if correction_feedback
+        else ""
+    )
 
     system_prompt = (
         "You are InkWhisper Podcast Studio's showrunner planning a full-book, spoiler-permitted "
@@ -742,35 +925,33 @@ def generate_episode_outline(
         "RULES:\n"
         "- Base everything strictly on <book_notes>. Never invent events, quotes, or characters.\n"
         "- Keep JSON keys strictly in English. Write all string VALUES naturally in the requested language.\n"
-        f"- Produce EXACTLY {preset_spec.act_count} distinct acts with meaningful, evocative titles "
-        f"of at most {ACT_TITLE_SAFE_MAX_CHARS} characters (hard limit {ACT_TITLE_MAX_CHARS}).\n"
-        f"- The {min_total_chars}–{max_total_chars} spoken-character budget and the per-act "
-        "targets apply to ACT DIALOGUE, not to summaries.\n"
-        "- Act summaries are metadata, not dialogue: write 1-3 short sentences describing the "
-        "specific beats and questions the hosts discuss. Each summary MUST be at most "
-        f"{ACT_SUMMARY_SAFE_MAX_CHARS} characters (hard schema limit {ACT_SUMMARY_MAX_CHARS}); "
-        "never exceed the hard limit and do not transcribe or summarize the full dialogue.\n"
+        f"- Produce EXACTLY {preset_spec.act_count} distinct acts with evocative titles "
+        f"(each title under {ACT_TITLE_SAFE_MAX_CHARS} chars).\n"
+        f"- Keep each act `summary` concise (under {ACT_SUMMARY_SAFE_MAX_CHARS} chars — "
+        "summary metadata is separate from the spoken dialogue budget).\n"
+        f"- Size the plan for a COMPLETE episode of {min_total}–{max_total} spoken characters "
+        f"across ALL {preset_spec.act_count} acts combined.\n"
         "- Return ONLY valid JSON with this exact shape:\n"
         "{\n"
         '  "title": "Compelling episode title",\n'
         '  "description": "1-2 sentence episode description.",\n'
         '  "acts": [\n'
-        '    {"title": "Act title", "summary": "Specific beats and questions the hosts discuss."}\n'
+        "    {\n"
+        '      "title": "Act title",\n'
+        '      "summary": "Concise narrative beats for this act.",\n'
+        '      "objective": "What the hosts should uncover or debate.",\n'
+        '      "key_elements": ["Character or theme 1", "Key event 2"]\n'
+        "    }\n"
         "  ]\n"
         "}"
     )
-    if correction_feedback:
-        system_prompt += (
-            "\nCORRECTION ATTEMPT:\n"
-            f"{correction_feedback}\n"
-            "Return only the complete JSON object, with no prose and no Markdown fences."
-        )
     user_content = (
         f"Book Title: {book_title}{author_line}\n"
         f"Duration Preset: {preset_spec.preset} ({preset_spec.label})\n"
-        f"Total Episode Character Budget (all acts combined): {min_total_chars} to {max_total_chars} chars\n"
+        f"Total Episode Character Budget (all acts combined): {min_total} to {max_total} chars\n"
         f"Depth Guidance: {preset_spec.depth_guidance}\n"
-        f"Suggested {preset_spec.act_count}-Act Arc:\n{blueprint_lines}\n\n"
+        f"Required {preset_spec.act_count}-Act Structure & Pre-allocated Budgets:\n{blueprint_lines}\n"
+        f"{feedback_block}\n"
         "<book_notes>\n"
         f"{book_brief}\n"
         "</book_notes>\n\n"
@@ -780,46 +961,25 @@ def generate_episode_outline(
     raw = sarvam_client.run_text_completion(
         system_prompt=system_prompt,
         user_content=user_content,
-        max_tokens=max_tokens or min(sarvam_client.max_tokens, OUTLINE_MAX_TOKENS),
+        max_tokens=max_tokens_override or min(sarvam_client.max_tokens, OUTLINE_MAX_TOKENS),
     )
-    try:
-        return _parse_outline_json(raw, preset_spec)
-    except PodcastScriptValidationError:
-        logger.warning(
-            "Episode outline rejected (chars=%d, excerpt=%r)",
-            len(raw),
-            _safe_response_excerpt(raw),
+    classified = classify_json_response(raw)
+    if classified.kind == "repairable_syntax":
+        parsed = _repair_json_syntax(
+            sarvam_client,
+            raw_invalid=raw,
+            context_label="episode outline",
+            schema_hint='{"title": "...", "description": "...", "acts": [{"title": "...", "summary": "...", "objective": "...", "key_elements": ["..."]}]}',
         )
-        raise
+    else:
+        parsed = _extract_json_object(raw, context_label="episode outline")
 
-
-def _build_outline_correction_feedback(
-    error: Exception,
-    preset_spec: DurationPresetSpec,
-) -> str:
-    reason = " ".join((getattr(error, "message", None) or str(error)).split())[:500]
-    return (
-        f"The previous outline response could not be used: {reason}\n"
-        "Return ONLY one complete JSON object with this exact shape, with no prose, "
-        "no Markdown code fences, no comments, and no trailing commas:\n"
-        "{\n"
-        '  "title": "Compelling episode title",\n'
-        '  "description": "1-2 sentence episode description.",\n'
-        '  "acts": [\n'
-        '    {"title": "Act title", "summary": "Specific beats and questions the hosts discuss."}\n'
-        "  ]\n"
-        "}\n"
-        f"Return exactly {preset_spec.act_count} acts. Close every brace and bracket. "
-        f"Keep titles under {ACT_TITLE_SAFE_MAX_CHARS} characters and summaries under "
-        f"{ACT_SUMMARY_SAFE_MAX_CHARS} characters. If the previous response was truncated, "
-        "finish the complete JSON object rather than returning a fragment."
+    return _validate_outline_payload(
+        parsed,
+        preset_spec,
+        spec.code,
+        chars_per_minute=chars_per_minute,
     )
-
-
-def _next_outline_max_tokens(sarvam_client: SarvamClient, current: int | None) -> int:
-    ceiling = sarvam_client.max_tokens
-    base = OUTLINE_MAX_TOKENS if current is None else current
-    return min(ceiling, max(base, base * 2))
 
 
 def _generate_outline_with_repair(
@@ -831,14 +991,12 @@ def _generate_outline_with_repair(
     duration_preset: DurationPreset,
     language_code: str,
     hosts: tuple[PodcastHostSpec, PodcastHostSpec],
+    chars_per_minute: float | None = None,
 ) -> EpisodeOutline:
-    preset_spec = get_duration_preset_spec(duration_preset)
     feedback: str | None = None
-    max_tokens: int | None = None
-    last_error: Exception | None = None
-    max_attempts = MAX_OUTLINE_CORRECTION_ATTEMPTS + 1
-
-    for attempt in range(max_attempts):
+    last_error: PodcastScriptValidationError | None = None
+    current_max_tokens = min(sarvam_client.max_tokens, OUTLINE_MAX_TOKENS)
+    for attempt in range(MAX_OUTLINE_CORRECTION_ATTEMPTS + 1):
         try:
             return generate_episode_outline(
                 sarvam_client,
@@ -848,243 +1006,29 @@ def _generate_outline_with_repair(
                 duration_preset=duration_preset,
                 language_code=language_code,
                 hosts=hosts,
+                chars_per_minute=chars_per_minute,
                 correction_feedback=feedback,
-                max_tokens=max_tokens,
+                max_tokens_override=current_max_tokens,
             )
         except PodcastScriptValidationError as exc:
             last_error = exc
-            if attempt + 1 >= max_attempts:
+            if attempt >= MAX_OUTLINE_CORRECTION_ATTEMPTS:
                 break
-            feedback = _build_outline_correction_feedback(exc, preset_spec)
-            max_tokens = _next_outline_max_tokens(sarvam_client, max_tokens)
-            logger.warning(
-                "Outline regeneration required (attempt=%d/%d, reason=%s)",
-                attempt + 1,
-                max_attempts,
-                (getattr(exc, "message", None) or str(exc))[:300],
+            if "truncated" in exc.message.lower():
+                current_max_tokens = min(sarvam_client.max_tokens, current_max_tokens * 2)
+            feedback = (
+                f"CORRECTION ATTEMPT {attempt + 1}: Previous attempt failed validation: {exc.message} "
+                f"Keep titles under {ACT_TITLE_SAFE_MAX_CHARS} chars, "
+                f"summaries under {ACT_SUMMARY_SAFE_MAX_CHARS} chars, "
+                "and return a single complete JSON object."
             )
-        except SarvamServiceError as exc:
-            message = str(exc).lower()
-            if not any(
-                token in message
-                for token in ("truncat", "empty completion", "output token limit")
-            ):
-                raise
-            last_error = exc
-            if attempt + 1 >= max_attempts:
-                break
-            feedback = _build_outline_correction_feedback(exc, preset_spec)
-            max_tokens = _next_outline_max_tokens(sarvam_client, max_tokens)
-            logger.warning(
-                "Outline regeneration required after truncation/empty response "
-                "(attempt=%d/%d, next_max_tokens=%d)",
-                attempt + 1,
-                max_attempts,
-                max_tokens,
-            )
-
     assert last_error is not None
     raise last_error
 
 
-def _outline_metadata_problems(outline: EpisodeOutline) -> list[str]:
-    """Return schema-limit violations for LLM-generated act metadata.
-
-    Act summaries and titles are descriptive metadata, so oversized values are a
-    generation defect to correct upstream rather than content to truncate silently.
-    """
-    problems: list[str] = []
-    for act in outline.acts:
-        if len(act.summary) > ACT_SUMMARY_MAX_CHARS:
-            problems.append(
-                f"Act {act.act_index + 1} ('{act.title}') summary is {len(act.summary)} "
-                f"characters; the schema limit is {ACT_SUMMARY_MAX_CHARS}."
-            )
-        if len(act.title) > ACT_TITLE_MAX_CHARS:
-            problems.append(
-                f"Act {act.act_index + 1} title is {len(act.title)} characters; "
-                f"the schema limit is {ACT_TITLE_MAX_CHARS}."
-            )
-    return problems
-
-
-def _correct_outline_metadata(
-    sarvam_client: SarvamClient,
-    *,
-    outline: EpisodeOutline,
-    book_brief: str,
-    book_title: str,
-    book_author: str | None,
-    duration_preset: DurationPreset,
-    language_code: str,
-    hosts: tuple[PodcastHostSpec, PodcastHostSpec],
-) -> EpisodeOutline | None:
-    """Run one bounded LLM correction that rewrites oversized summaries/titles.
-
-    Act count, order, and all previously generated dialogue remain untouched.
-    Returns None when the correction is malformed or still exceeds a schema limit
-    so the caller can retry within its bounded budget or fail cleanly.
-    """
-    spec = get_language_spec(language_code)
-    lang_directive = build_response_language_instruction(spec.code)
-    host_a, host_b = hosts
-    author_line = f"\nAuthor: {book_author}" if book_author else ""
-
-    oversized_lines = "\n".join(
-        f"Act {act.act_index + 1} — title {len(act.title)} chars, summary {len(act.summary)} chars:\n"
-        f"Title: {act.title}\nSummary: {act.summary}\n"
-        for act in outline.acts
-        if len(act.title) > ACT_TITLE_MAX_CHARS or len(act.summary) > ACT_SUMMARY_MAX_CHARS
-    )
-
-    system_prompt = (
-        "You are correcting act metadata for a two-host literary podcast outline.\n"
-        f"{lang_directive}\n"
-        "Hosts:\n"
-        f"- host_a ({host_a.name}, {PODCAST_HOST_A_ARCHETYPE}): {host_a.personality}\n"
-        f"- host_b ({host_b.name}, {PODCAST_HOST_B_ARCHETYPE}): {host_b.personality}\n"
-        "TASK: Return corrected act summaries and, only when needed, shortened act titles. "
-        "Keep the same number of acts and the same order. Summaries are metadata, not "
-        "dialogue: 1-3 short sentences covering the specific beats and questions the hosts "
-        "discuss. Do not transcribe dialogue or write full plot prose.\n"
-        f"Each summary MUST be at most {ACT_SUMMARY_MAX_CHARS} characters (hard schema limit); "
-        f"aim for at most {ACT_SUMMARY_SAFE_MAX_CHARS} characters.\n"
-        f"Each title MUST be at most {ACT_TITLE_MAX_CHARS} characters (hard schema limit); "
-        f"aim for at most {ACT_TITLE_SAFE_MAX_CHARS} characters. Keep existing titles unless "
-        "one exceeds its hard limit.\n"
-        "Return ONLY valid JSON with this exact shape:\n"
-        '{"summaries": ["Act 1 summary", "Act 2 summary"], "titles": ["Act 1 title", "Act 2 title"]}\n'
-        "`titles` is optional; if omitted, keep the original titles."
-    )
-
-    user_content = (
-        f"Episode Title: {outline.title}\n"
-        f"Book Title: {book_title}{author_line}\n"
-        f"Duration Preset: {duration_preset}\n"
-        f"Language: {language_code}\n"
-        f"HARD LIMIT: {ACT_SUMMARY_MAX_CHARS} characters per summary. "
-        f"SAFE TARGET: {ACT_SUMMARY_SAFE_MAX_CHARS} characters.\n\n"
-        "<oversized_summaries>\n"
-        f"{oversized_lines}\n"
-        "</oversized_summaries>\n\n"
-        "<outline_acts>\n"
-        f"{json.dumps([{'title': act.title, 'summary': act.summary} for act in outline.acts], ensure_ascii=False, indent=2)}\n"
-        "</outline_acts>\n\n"
-        "<book_notes>\n"
-        f"{book_brief}\n"
-        "</book_notes>\n\n"
-        "Return the corrected summaries JSON now."
-    )
-
-    raw = sarvam_client.run_text_completion(
-        system_prompt=system_prompt,
-        user_content=user_content,
-        max_tokens=min(sarvam_client.max_tokens, 2048),
-    )
-    try:
-        parsed = _extract_json_object(raw, context_label="corrected act summaries")
-    except PodcastScriptValidationError:
-        # Also accept a bare JSON array of summaries, which some clients emit.
-        decoded_list = _extract_json_array(raw, context_label="corrected act summaries")
-        if decoded_list is None:
-            return None
-        parsed = {"summaries": decoded_list}
-
-    corrected: list[str] | None = None
-    corrected_titles: list[str] | None = None
-    raw_summaries = parsed.get("summaries")
-    if isinstance(raw_summaries, list):
-        corrected = [_clean_str(item) for item in raw_summaries]
-        raw_titles = parsed.get("titles")
-        if isinstance(raw_titles, list):
-            corrected_titles = [_clean_str(item) for item in raw_titles]
-    else:
-        raw_acts = parsed.get("acts")
-        if isinstance(raw_acts, list):
-            corrected = []
-            extracted_titles: list[str] = []
-            titles_complete = True
-            for item in raw_acts:
-                if not isinstance(item, dict):
-                    corrected = None
-                    break
-                summary = _clean_str(item.get("summary"))
-                if not summary:
-                    corrected = None
-                    break
-                corrected.append(summary)
-                item_title = item.get("title")
-                if isinstance(item_title, str) and item_title.strip():
-                    extracted_titles.append(_clean_str(item_title))
-                else:
-                    titles_complete = False
-                    extracted_titles.append("")
-            if corrected is not None and titles_complete:
-                corrected_titles = extracted_titles
-
-    if corrected is None or len(corrected) != len(outline.acts):
-        return None
-    if any(not summary for summary in corrected):
-        return None
-    if corrected_titles is not None:
-        if len(corrected_titles) != len(outline.acts) or any(
-            not title for title in corrected_titles
-        ):
-            return None
-        for act, title in zip(outline.acts, corrected_titles, strict=True):
-            if len(title) > ACT_TITLE_MAX_CHARS:
-                return None
-
-    for act, summary in zip(outline.acts, corrected, strict=True):
-        if len(summary) > ACT_SUMMARY_MAX_CHARS:
-            return None
-
-    return EpisodeOutline(
-        title=outline.title,
-        description=outline.description,
-        acts=[
-            EpisodeOutlineAct(
-                act_index=act.act_index,
-                title=(
-                    corrected_titles[idx]
-                    if corrected_titles is not None
-                    else act.title
-                ),
-                summary=summary,
-            )
-            for idx, (act, summary) in enumerate(zip(outline.acts, corrected, strict=True))
-        ],
-    )
-
-
-def _iter_balanced_object_spans(text: str) -> list[tuple[int, int]]:
-    """Return every balanced ``{...}`` span, outermost-first, including nested objects.
-
-    Unlike top-level-only scanning, this recovers a complete JSON object when prose
-    (or an illustrative snippet) contains an unmatched brace before the real payload.
-    """
-    stack: list[tuple[int, int]] = []
-    spans: list[tuple[int, int]] = []
-    in_string = False
-    escaped = False
-    for idx, char in enumerate(text):
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == '"':
-            in_string = True
-        elif char == "{":
-            stack.append((idx, idx))
-        elif char == "}" and stack:
-            start, _ = stack.pop()
-            spans.append((start, idx + 1))
-    spans.sort(key=lambda span: (span[0], -(span[1] - span[0])))
-    return spans
+# ---------------------------------------------------------------------------
+# Act-by-act dialogue parsing, generation, and evidence-based reduction
+# ---------------------------------------------------------------------------
 
 
 def _parse_act_turns_value(
@@ -1118,11 +1062,7 @@ def _parse_act_turns_value(
         delivery_raw = item.get("delivery")
         delivery = _clean_str(delivery_raw)[:120] if isinstance(delivery_raw, str) else None
         cleaned_turns.append(
-            {
-                "host": role,
-                "text": dialogue_text,
-                "delivery": delivery or None,
-            }
+            {"host": role, "text": dialogue_text, "delivery": delivery or None}
         )
     return cleaned_turns
 
@@ -1133,202 +1073,8 @@ def _parse_act_turns_json(
     act_index: int,
     act_title: str,
 ) -> list[dict[str, str | None]]:
-    """Parse and validate a single act's JSON ``turns`` array.
-
-    The standard extractor is tried first. If it fails (for example because prose
-    before the payload contributed an unmatched brace), every balanced object span
-    is retried and the first one that fully validates is used. Partial or
-    syntactically incomplete payloads are never sliced or repaired into turns.
-    """
-    context_label = f"act {act_index + 1} dialogue"
-    try:
-        parsed = _extract_json_object(raw, context_label=context_label)
-    except PodcastScriptValidationError as exc:
-        original_error = exc
-        cleaned = _normalize_llm_json_text(raw)
-        for start, end in _iter_balanced_object_spans(cleaned):
-            candidate = _safe_json_loads(cleaned[start:end])
-            if not isinstance(candidate, dict):
-                continue
-            try:
-                return _parse_act_turns_value(
-                    candidate,
-                    act_index=act_index,
-                    act_title=act_title,
-                )
-            except PodcastScriptValidationError:
-                continue
-            logger.debug(
-                "Recovered act dialogue from a nested JSON object span "
-                "(act_index=%d, span_chars=%d).",
-                act_index,
-                end - start,
-            )
-        raise original_error
+    parsed = _extract_json_object(raw, context_label=f"act {act_index + 1} dialogue")
     return _parse_act_turns_value(parsed, act_index=act_index, act_title=act_title)
-
-
-class _DialogueAttemptError(PodcastScriptValidationError):
-    """A single act-dialogue attempt that failed, carrying the raw response."""
-
-    def __init__(self, message: str, raw: str) -> None:
-        super().__init__(message)
-        self.raw = raw
-
-
-def _json_container_depth(text: str) -> int:
-    """Return the net open brace/bracket depth, ignoring string contents."""
-    depth = 0
-    in_string = False
-    escaped = False
-    for char in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == '"':
-            in_string = True
-        elif char in "{[":
-            depth += 1
-        elif char in "}]":
-            depth = max(0, depth - 1)
-    return depth
-
-
-def _has_complete_json_value(text: str) -> bool:
-    """Return whether any complete JSON object/array exists in the response."""
-    if _safe_json_loads(text) is not None:
-        return True
-    for block in _FENCE_BLOCK_RE.findall(text):
-        if _safe_json_loads(block.strip()) is not None:
-            return True
-    for open_char, close_char in (("{", "}"), ("[", "]")):
-        for start, end in _iter_top_level_container_spans(text, open_char, close_char):
-            if _safe_json_loads(text[start:end]) is not None:
-                return True
-    return False
-
-
-def _classify_dialogue_response(raw: str) -> tuple[bool, str]:
-    """Classify a failed dialogue response as truncated/incomplete vs invalid.
-
-    Returns ``(truncated_like, reason)``. Only genuinely unclosed containers or a
-    response that ends mid-structure are treated as truncation; a balanced but
-    syntactically invalid payload is reported separately so token growth is not
-    used as a substitute for a formatting correction.
-    """
-    cleaned = _normalize_llm_json_text(raw)
-    if not cleaned:
-        return True, "empty response"
-    if _json_container_depth(cleaned) > 0:
-        return True, "unclosed JSON container(s)"
-    if _has_complete_json_value(cleaned):
-        return False, "complete JSON value present but rejected by schema validation"
-    if cleaned.rstrip().endswith(("}", "]")):
-        return False, "balanced response with no parsable JSON value (invalid JSON syntax)"
-    return True, "response does not end with a closing brace/bracket"
-
-
-def _next_dialogue_max_tokens(
-    sarvam_client: SarvamClient,
-    current: int | None,
-    *,
-    truncated_like: bool,
-) -> int:
-    """Raise the act token allowance on truncation, capped by the client ceiling."""
-    ceiling = sarvam_client.max_tokens
-    base = min(ceiling, DIALOGUE_MAX_TOKENS)
-    if current is not None:
-        base = current
-    if not truncated_like:
-        return base
-    return min(ceiling, max(base, base * 2))
-
-
-def _build_act_dialogue_correction_feedback(
-    error: Exception,
-    *,
-    act: EpisodeOutlineAct,
-    outline: EpisodeOutline,
-    duration_preset: DurationPreset,
-    language_code: str,
-    chars_used_so_far: int,
-    truncated_like: bool,
-) -> str:
-    preset_spec = get_duration_preset_spec(duration_preset)
-    (
-        min_total,
-        max_total,
-        remaining_min,
-        remaining_max,
-        act_low,
-        act_cap,
-    ) = _compute_act_budget(
-        preset_spec=preset_spec,
-        language_code=language_code,
-        act_index=act.act_index,
-        total_acts=len(outline.acts),
-        chars_used_so_far=chars_used_so_far,
-    )
-    reason_text = " ".join((getattr(error, "message", None) or str(error)).split())[:500]
-    truncation_note = (
-        "The previous response appears to have been truncated or left unclosed; "
-        "finish the complete JSON object instead of returning a fragment."
-        if truncated_like
-        else "The previous response was complete JSON but failed dialogue validation."
-    )
-    return (
-        f"The previous act {act.act_index + 1} response could not be used: {reason_text}\n"
-        f"{truncation_note}\n"
-        "Return ONLY one complete JSON object for this act with this exact shape:\n"
-        "{\n"
-        '  "turns": [\n'
-        '    {"host": "host_a", "text": "Spoken dialogue turn.", "delivery": "warm, reflective"}\n'
-        "  ]\n"
-        "}\n"
-        "Requirements:\n"
-        f"- Act {act.act_index + 1} of {len(outline.acts)}: \"{act.title}\". "
-        f"Focus: {act.summary}\n"
-        "- Write natural spoken dialogue for BOTH hosts; host_a and host_b must both appear.\n"
-        f"- Target {preset_spec.turns_per_act_min}-{preset_spec.turns_per_act_max} turns for "
-        f"this act, aiming for {act_low}-{act_cap} characters (do not exceed {act_cap}).\n"
-        f"- Complete episode budget across all {len(outline.acts)} acts: {min_total}-{max_total} "
-        f"characters; already used by prior acts: {chars_used_so_far}; "
-        f"remaining: {remaining_min}-{remaining_max}.\n"
-        "- Ground every claim strictly in <book_notes>; never invent plot events, names, or quotes.\n"
-        "- Include every turn and do not stop early. If the previous response was truncated, "
-        "finish the complete JSON object rather than returning a fragment.\n"
-        "- No prose, no Markdown fences, no comments, no trailing commas; close every brace "
-        "and bracket."
-    )
-
-
-def _log_dialogue_repair_exhausted(
-    *,
-    context_label: str,
-    raw: str,
-    max_tokens: int,
-    truncated_like: bool,
-    reason: str,
-) -> None:
-    logger.warning(
-        "Act dialogue repair exhausted (context=%s, chars=%d, max_tokens=%d, "
-        "truncated_like=%s, reason=%s, excerpt=%r)",
-        context_label,
-        len(raw),
-        max_tokens,
-        truncated_like,
-        reason,
-        _safe_response_excerpt(raw),
-    )
-
-
-def _act_dialogue_char_count(turns: list[dict[str, str | None]]) -> int:
-    return len(" ".join((t.get("text") or "").strip() for t in turns))
 
 
 def _compute_act_budget(
@@ -1338,26 +1084,73 @@ def _compute_act_budget(
     act_index: int,
     total_acts: int,
     chars_used_so_far: int,
+    act_override: EpisodeOutlineAct | None = None,
+    chars_per_minute: float | None = None,
 ) -> tuple[int, int, int, int, int, int]:
     """Return `(min_total, max_total, remaining_min, remaining_max, act_low, act_cap)`."""
-    min_total, max_total = get_target_char_bounds(preset_spec, language_code)
-    target_low, target_high = get_target_chars_per_act(preset_spec, language_code)
+    min_total, max_total = get_target_char_bounds(
+        preset_spec,
+        language_code,
+        chars_per_minute=chars_per_minute,
+    )
     remaining_acts = max(1, total_acts - act_index)
     remaining_min = max(0, min_total - chars_used_so_far)
     remaining_max = max(0, max_total - chars_used_so_far)
 
-    if remaining_acts == 1:
-        # Final act must keep the whole episode inside [min_total, max_total].
-        act_low = remaining_min
-        act_cap = remaining_max
+    if act_override and act_override.target_chars_max > 0:
+        target_low = act_override.target_chars_min
+        target_high = act_override.target_chars_max
     else:
-        # Leave fair budget for every remaining act so earlier acts never consume too much.
+        allocs = allocate_act_budgets(
+            preset_spec,
+            language_code,
+            chars_per_minute=chars_per_minute,
+        )
+        target_low, target_high = allocs[min(act_index, len(allocs) - 1)]
+
+    if remaining_acts == 1:
+        # Leave small headroom so final act stays cleanly inside episode max.
+        safe_remaining_max = max(0, int(round(remaining_max * 0.96)))
+        act_cap = min(target_high, safe_remaining_max) if safe_remaining_max > 0 else remaining_max
+        act_low = min(remaining_min, act_cap)
+    else:
         fair_max_share = remaining_max // remaining_acts
         fair_min_share = max(0, remaining_min // remaining_acts)
         act_cap = min(target_high, fair_max_share)
         act_low = min(max(target_low, fair_min_share), act_cap)
 
     return min_total, max_total, remaining_min, remaining_max, act_low, act_cap
+
+
+def _validate_single_act(
+    turns: list[dict[str, str | None]],
+    *,
+    act_index: int,
+    language_code: str,
+    act_cap: int | None = None,
+) -> tuple[int, str | None]:
+    """Validate an act's roles, language, and optional cap; returns `(char_count, budget_error)`."""
+    if not turns:
+        raise PodcastScriptValidationError(f"Act {act_index + 1} has no dialogue turns.")
+    roles = {t.get("host") for t in turns}
+    if not roles.issubset({"host_a", "host_b"}):
+        raise PodcastScriptValidationError(f"Act {act_index + 1} contains invalid host role.")
+    if roles != {"host_a", "host_b"}:
+        raise PodcastScriptValidationError(
+            f"Act {act_index + 1} must include both host_a and host_b."
+        )
+
+    spec = get_language_spec(language_code)
+    joined = " ".join((t.get("text") or "").strip() for t in turns)
+    if spec.code != "en-IN" and _script_ratio(joined, spec.code) < 0.35:
+        raise PodcastScriptValidationError(
+            f"Act {act_index + 1} dialogue does not appear to be written in {spec.english_name} ({spec.code})."
+        )
+
+    char_count = len(joined)
+    if act_cap is not None and act_cap > 0 and char_count > act_cap:
+        return char_count, f"Act {act_index + 1} length {char_count} exceeds act budget {act_cap}."
+    return char_count, None
 
 
 def generate_act_dialogue(
@@ -1371,11 +1164,14 @@ def generate_act_dialogue(
     language_code: str,
     hosts: tuple[PodcastHostSpec, PodcastHostSpec],
     previous_act_tail: list[PodcastTurnSchema] | None = None,
+    previous_act_summary: str | None = None,
     chars_used_so_far: int = 0,
+    chars_per_minute: float | None = None,
+    override_target_range: tuple[int, int] | None = None,
     correction_feedback: str | None = None,
-    max_tokens: int | None = None,
+    max_tokens_override: int | None = None,
 ) -> list[dict[str, str | None]]:
-    """Generate natural back-and-forth dialogue turns for a single act."""
+    """Generate natural two-host dialogue for a single act within pre-allocated budget."""
     preset_spec = get_duration_preset_spec(duration_preset)
     spec = get_language_spec(language_code)
     lang_directive = build_response_language_instruction(spec.code)
@@ -1385,34 +1181,59 @@ def generate_act_dialogue(
         max_total,
         remaining_min,
         remaining_max,
-        act_low,
-        act_cap,
+        computed_low,
+        computed_cap,
     ) = _compute_act_budget(
         preset_spec=preset_spec,
         language_code=spec.code,
         act_index=act.act_index,
         total_acts=len(outline.acts),
         chars_used_so_far=chars_used_so_far,
+        act_override=act,
+        chars_per_minute=chars_per_minute,
     )
+    act_low, act_cap = override_target_range or (computed_low, computed_cap)
+    # Aim slightly below hard cap so natural phrasing lands inside bounds on pass 1.
+    aim_low = max(1, min(act_low, int(round(act_cap * 0.65))))
+    aim_high = max(aim_low, int(round(act_cap * 0.90)))
+
     is_first = act.act_index == 0
     is_last = act.act_index == len(outline.acts) - 1
-
     flow_note = (
-        "This is the OPENING act: welcome listeners briefly and hook them into the book."
+        "OPENING act: welcome listeners briefly and hook them into the book."
         if is_first
         else (
-            "This is the FINAL act: synthesize the ending, lingering themes, and close the episode warmly."
+            "FINAL act: synthesize the ending, lingering themes, and close warmly."
             if is_last
-            else "This is a MIDDLE act: continue smoothly from the previous act without re-introducing the podcast or repeating greetings."
+            else "MIDDLE act: continue seamlessly without re-introducing the show or repeating greetings."
         )
     )
 
-    prev_context = ""
+    continuity_parts: list[str] = []
+    if previous_act_summary:
+        continuity_parts.append(f"Previous act covered: {previous_act_summary}")
     if previous_act_tail:
         tail_lines = "\n".join(
             f"{t.host_name} ({t.host}): {t.text}" for t in previous_act_tail[-2:]
         )
-        prev_context = f"\n\n<previous_act_ending>\n{tail_lines}\n</previous_act_ending>"
+        continuity_parts.append(f"<previous_act_ending>\n{tail_lines}\n</previous_act_ending>")
+    continuity_block = ("\n\n" + "\n".join(continuity_parts)) if continuity_parts else ""
+
+    elements_line = (
+        f"Key Characters/Events/Themes: {', '.join(act.key_elements)}\n"
+        if act.key_elements
+        else ""
+    )
+    objective_line = f"Discussion Objective: {act.objective}\n" if act.objective else ""
+    feedback_block = (
+        f"\nCORRECTION FROM PREVIOUS ATTEMPT:\n{correction_feedback}\n"
+        if correction_feedback
+        else ""
+    )
+
+    turns_min = act.target_turns_min or preset_spec.turns_per_act_min
+    turns_max = act.target_turns_max or preset_spec.turns_per_act_max
+    per_turn_hint = max(60, aim_high // max(1, turns_max))
 
     system_prompt = (
         "You are writing a natural, engaging, two-host literary podcast conversation.\n"
@@ -1420,63 +1241,58 @@ def generate_act_dialogue(
         "Hosts:\n"
         f"- host_a ({host_a.name}, {PODCAST_HOST_A_ARCHETYPE}): {host_a.personality}\n"
         f"- host_b ({host_b.name}, {PODCAST_HOST_B_ARCHETYPE}): {host_b.personality}\n"
-        "STYLE & BUDGET RULES:\n"
-        "- Make it sound like a REAL spoken conversation — NOT two hosts alternating blocks of summary.\n"
-        "- Vary turn length naturally: quick reactions, follow-up questions, pushback, and thoughtful insights.\n"
-        "- Write idiomatic spoken dialogue directly in the requested language (never translated-sounding prose).\n"
-        "- Ground every claim in <book_notes>. Never invent plot events, names, or fake quotes.\n"
+        "RULES:\n"
+        "- Sound like a REAL spoken conversation with reactions, follow-up questions, "
+        "and respectful pushback — NOT alternating monologue summaries.\n"
+        "- Both host_a and host_b MUST speak.\n"
+        "- Write idiomatic spoken dialogue directly in the requested language (never awkward translations).\n"
+        "- Ground every claim strictly in <book_notes>. Never invent events, names, or fake quotes.\n"
         "- Full spoilers are allowed because listeners have finished the book.\n"
-        "- Strictly honor the character budget in the prompt: the episode budget covers ALL acts combined, "
-        "not each act independently. Stay concise and do not exceed this act's upper character limit.\n"
-        "- Keep JSON keys strictly in English. Return ONLY valid JSON with this shape:\n"
-        "{\n"
-        '  "turns": [\n'
-        '    {"host": "host_a", "text": "Spoken dialogue turn.", "delivery": "warm, reflective"}\n'
-        "  ]\n"
-        "}\n"
-        "Allowed `host` values: \"host_a\" or \"host_b\". `delivery` is optional."
+        "- Stay STRICTLY inside this act's character budget — the episode budget covers ALL acts combined.\n"
+        "- Keep turns crisp and free of filler. Do not pad or repeat points.\n"
+        "- Keep JSON keys strictly in English. Return ONLY one complete, valid JSON object:\n"
+        '{"turns": [{"host": "host_a", "text": "Spoken dialogue turn.", "delivery": "warm"}]}'
     )
-    if correction_feedback:
-        system_prompt += (
-            "\nCORRECTION ATTEMPT:\n"
-            f"{correction_feedback}\n"
-            "Return ONLY the complete JSON object for this act, with no prose and no "
-            "Markdown fences. Close every brace and bracket, include every turn, and "
-            "do not stop early."
-        )
 
     user_content = (
-        f"Episode Title: {outline.title}\n"
+        f"Episode Title: {outline.title} ({preset_spec.preset}, {preset_spec.label})\n"
         f"Book Title: {book_title}\n"
         f"Act {act.act_index + 1} of {len(outline.acts)}: {act.title}\n"
-        f"Act Focus: {act.summary}\n"
-        f"Preset Depth: {preset_spec.depth_guidance}\n"
-        f"COMPLETE EPISODE Character Budget (ALL {len(outline.acts)} acts COMBINED, not per act): "
-        f"{min_total} to {max_total} spoken characters.\n"
-        f"Characters already used by prior acts: {chars_used_so_far}.\n"
-        f"Remaining episode budget: {remaining_min} to {remaining_max} spoken characters.\n"
-        f"Target for THIS act ONLY: {preset_spec.turns_per_act_min} to {preset_spec.turns_per_act_max} turns, "
-        f"aiming for {act_low} to {act_cap} spoken characters (DO NOT exceed {act_cap} characters for this act).\n"
+        f"Act Summary: {act.summary}\n"
+        f"{objective_line}"
+        f"{elements_line}"
+        f"Depth: {act.depth or preset_spec.depth_guidance}\n"
+        f"EPISODE Total Budget (ALL {len(outline.acts)} acts COMBINED): {min_total}–{max_total} chars.\n"
+        f"Already used by prior acts: {chars_used_so_far} chars (remaining: {remaining_min}–{remaining_max}).\n"
+        f"THIS ACT Target: {turns_min}–{turns_max} turns (~{per_turn_hint} chars/turn avg), "
+        f"aim for {aim_low}–{aim_high} chars (HARD MAX: {act_cap} chars).\n"
         f"Flow: {flow_note}"
-        f"{prev_context}\n\n"
+        f"{continuity_block}"
+        f"{feedback_block}\n\n"
         "<book_notes>\n"
         f"{book_brief}\n"
         "</book_notes>\n\n"
-        "Generate the act dialogue JSON now."
+        "Return ONLY the act dialogue JSON now."
     )
 
     raw = sarvam_client.run_text_completion(
         system_prompt=system_prompt,
         user_content=user_content,
-        max_tokens=max_tokens or min(sarvam_client.max_tokens, DIALOGUE_MAX_TOKENS),
+        max_tokens=max_tokens_override or min(sarvam_client.max_tokens, DIALOGUE_MAX_TOKENS),
     )
-    try:
-        return _parse_act_turns_json(raw, act_index=act.act_index, act_title=act.title)
-    except PodcastScriptValidationError as exc:
-        raise _DialogueAttemptError(str(exc), raw) from exc
+    classified = classify_json_response(raw)
+    if classified.kind == "repairable_syntax":
+        parsed = _repair_json_syntax(
+            sarvam_client,
+            raw_invalid=raw,
+            context_label=f"act {act.act_index + 1} dialogue",
+            schema_hint='{"turns": [{"host": "host_a", "text": "...", "delivery": "..."}]}',
+        )
+        return _parse_act_turns_value(parsed, act_index=act.act_index, act_title=act.title)
+    return _parse_act_turns_json(raw, act_index=act.act_index, act_title=act.title)
 
 
-def _generate_act_dialogue_with_repair(
+def _generate_act_with_budget_guard(
     sarvam_client: SarvamClient,
     *,
     book_brief: str,
@@ -1486,29 +1302,48 @@ def _generate_act_dialogue_with_repair(
     duration_preset: DurationPreset,
     language_code: str,
     hosts: tuple[PodcastHostSpec, PodcastHostSpec],
-    previous_act_tail: list[PodcastTurnSchema] | None = None,
-    chars_used_so_far: int = 0,
+    previous_act_tail: list[PodcastTurnSchema] | None,
+    previous_act_summary: str | None,
+    chars_used_so_far: int,
+    chars_per_minute: float | None = None,
 ) -> list[dict[str, str | None]]:
-    """Generate one act with bounded, act-specific repair on malformed/truncated JSON.
+    """Generate one act with bounded syntax/schema retry and evidence-based budget reduction."""
+    preset_spec = get_duration_preset_spec(duration_preset)
+    _, _, _, remaining_max, act_low, act_cap = _compute_act_budget(
+        preset_spec=preset_spec,
+        language_code=language_code,
+        act_index=act.act_index,
+        total_acts=len(outline.acts),
+        chars_used_so_far=chars_used_so_far,
+        act_override=act,
+        chars_per_minute=chars_per_minute,
+    )
+    remaining_acts = max(1, len(outline.acts) - act.act_index)
+    # Prompt aims tightly (~90% weighted share via `act_cap`), while the hard
+    # rejection guard uses the fair remaining episode share so acts slightly
+    # above 90% don't trigger unnecessary paid regenerations.
+    if remaining_acts == 1:
+        guard_cap = remaining_max
+    else:
+        fair_max_share = remaining_max // remaining_acts
+        guard_cap = min(remaining_max, max(act_cap, fair_max_share))
 
-    The initial attempt plus up to ``MAX_DIALOGUE_CORRECTION_ATTEMPTS`` corrections
-    retry only this act. Already-valid acts are never regenerated. Token budgets
-    increase only for genuinely truncated/empty responses and never exceed the
-    Sarvam client's configured ceiling.
-    """
+    best_turns: list[dict[str, str | None]] | None = None
+    best_chars = 0
     feedback: str | None = None
-    max_tokens: int | None = None
-    last_error: Exception | None = None
-    last_raw = ""
-    last_truncated = False
-    last_reason = ""
-    max_attempts = MAX_DIALOGUE_CORRECTION_ATTEMPTS + 1
-    context_label = f"act {act.act_index + 1} dialogue"
-    initial_max_tokens = min(sarvam_client.max_tokens, DIALOGUE_MAX_TOKENS)
+    current_max_tokens = min(sarvam_client.max_tokens, DIALOGUE_MAX_TOKENS)
+    last_error: PodcastScriptValidationError | None = None
+    max_attempts = 1 + MAX_DIALOGUE_CORRECTION_ATTEMPTS
 
     for attempt in range(max_attempts):
+        # Tighten the requested range explicitly after an oversized attempt.
+        override_range: tuple[int, int] | None = None
+        if best_turns is not None and act_cap > 0:
+            shrink_target = max(act_low, int(round(act_cap * 0.85)))
+            override_range = (max(1, int(round(shrink_target * 0.65))), shrink_target)
+
         try:
-            return generate_act_dialogue(
+            candidate = generate_act_dialogue(
                 sarvam_client,
                 book_brief=book_brief,
                 book_title=book_title,
@@ -1518,349 +1353,145 @@ def _generate_act_dialogue_with_repair(
                 language_code=language_code,
                 hosts=hosts,
                 previous_act_tail=previous_act_tail,
+                previous_act_summary=previous_act_summary,
                 chars_used_so_far=chars_used_so_far,
+                chars_per_minute=chars_per_minute,
+                override_target_range=override_range,
                 correction_feedback=feedback,
-                max_tokens=max_tokens,
+                max_tokens_override=current_max_tokens,
             )
-        except _DialogueAttemptError as exc:
-            last_error = exc
-            last_raw = exc.raw
-            last_truncated, last_reason = _classify_dialogue_response(exc.raw)
-            effective_max = max_tokens if max_tokens is not None else initial_max_tokens
-            if attempt + 1 >= max_attempts:
-                _log_dialogue_repair_exhausted(
-                    context_label=context_label,
-                    raw=last_raw,
-                    max_tokens=effective_max,
-                    truncated_like=last_truncated,
-                    reason=last_reason,
-                )
-                break
-            feedback = _build_act_dialogue_correction_feedback(
-                exc,
-                act=act,
-                outline=outline,
-                duration_preset=duration_preset,
+            char_count, budget_error = _validate_single_act(
+                candidate,
+                act_index=act.act_index,
                 language_code=language_code,
-                chars_used_so_far=chars_used_so_far,
-                truncated_like=last_truncated,
+                act_cap=guard_cap if attempt == 0 else None,
             )
-            max_tokens = _next_dialogue_max_tokens(
-                sarvam_client, max_tokens, truncated_like=last_truncated
-            )
-            logger.warning(
-                "Act dialogue regeneration required (attempt=%d/%d, act=%d, chars=%d, "
-                "truncated_like=%s, reason=%s, next_max_tokens=%d)",
-                attempt + 1,
-                max_attempts,
-                act.act_index + 1,
-                len(last_raw),
-                last_truncated,
-                last_reason,
-                max_tokens,
-            )
-        except SarvamServiceError as exc:
-            message = str(exc).lower()
-            if not any(
-                token in message
-                for token in ("truncat", "empty completion", "output token limit")
-            ):
-                raise
+        except PodcastScriptValidationError as exc:
             last_error = exc
-            last_truncated, last_reason = True, str(exc)
-            effective_max = max_tokens if max_tokens is not None else initial_max_tokens
+            if "truncated" in exc.message.lower():
+                current_max_tokens = min(sarvam_client.max_tokens, current_max_tokens * 2)
+            feedback = f"CORRECTION ATTEMPT {attempt + 1}: Previous attempt failed validation: {exc.message}"
             if attempt + 1 >= max_attempts:
-                _log_dialogue_repair_exhausted(
-                    context_label=context_label,
-                    raw="",
-                    max_tokens=effective_max,
-                    truncated_like=True,
-                    reason=last_reason,
-                )
                 break
-            feedback = _build_act_dialogue_correction_feedback(
-                exc,
-                act=act,
-                outline=outline,
-                duration_preset=duration_preset,
-                language_code=language_code,
-                chars_used_so_far=chars_used_so_far,
-                truncated_like=True,
-                reason=last_reason,
-            )
-            max_tokens = _next_dialogue_max_tokens(
-                sarvam_client, max_tokens, truncated_like=True
-            )
-            logger.warning(
-                "Act dialogue regeneration required after truncation/empty response "
-                "(attempt=%d/%d, act=%d, next_max_tokens=%d)",
-                attempt + 1,
-                max_attempts,
-                act.act_index + 1,
-                max_tokens,
-            )
+            continue
 
+        # Accept immediately when within allocated guard cap.
+        if guard_cap <= 0 or char_count <= guard_cap:
+            return candidate
+
+        # Evidence-based tracking: keep strictly shorter valid reductions even if partial!
+        if best_turns is None or char_count < best_chars:
+            best_turns = candidate
+            best_chars = char_count
+
+        if attempt + 1 >= max_attempts:
+            break
+
+        excess = best_chars - guard_cap
+        logger.info(
+            "Act %d exceeded budget guard (%d > %d chars, excess=%d); regenerating more concisely (attempt=%d/%d).",
+            act.act_index + 1,
+            best_chars,
+            guard_cap,
+            excess,
+            attempt + 1,
+            MAX_DIALOGUE_CORRECTION_ATTEMPTS,
+        )
+        feedback = (
+            f"CORRECTION ATTEMPT {attempt + 1}: Previous draft was {best_chars} chars, "
+            f"exceeding this act's {guard_cap}-char cap by {excess} chars. Keep both hosts, "
+            "the plot beats, and the discussion objective, but tighten every turn so the total "
+            f"stays under {int(round(guard_cap * 0.92))} chars."
+        )
+        last_error = PodcastScriptValidationError(budget_error or "Act exceeded budget.")
+
+    # If we got a valid (non-truncated, both-hosts, right-language) best candidate,
+    # return it so the episode-level check can judge whether total episode fits!
+    if best_turns is not None:
+        return best_turns
     assert last_error is not None
     raise last_error
 
 
-def adjust_act_dialogue_length(
-    sarvam_client: SarvamClient,    *,
-    book_brief: str,
-    outline: EpisodeOutline,
-    act: EpisodeOutlineAct,
-    current_turns: list[dict[str, str | None]],
-    direction: str,
-    target_min_chars: int,
-    target_max_chars: int,
-    episode_min_chars: int,
-    episode_max_chars: int,
-    other_acts_chars: int,
-    duration_preset: DurationPreset,
-    language_code: str,
-    hosts: tuple[PodcastHostSpec, PodcastHostSpec],
-    correction_feedback: str | None = None,
-    max_tokens: int | None = None,
-) -> list[dict[str, str | None]]:
-    """Ask Sarvam to tighten or deepen one act without losing plot, themes, or banter."""
-    preset_spec = get_duration_preset_spec(duration_preset)
-    spec = get_language_spec(language_code)
-    lang_directive = build_response_language_instruction(spec.code)
-    host_a, host_b = hosts
-    current_chars = _act_dialogue_char_count(current_turns)
-    action_label = "SHORTEN" if direction == "shorten" else "EXPAND"
-    instruction = (
-        "Tighten phrasing and trim repetition while preserving ALL key plot events, themes, "
-        "character analysis, natural two-host back-and-forth, and the act's arc. "
-        "Do NOT delete the act or end abruptly."
-        if direction == "shorten"
-        else "Deepen the hosts' literary analysis, follow-up questions, and character/theme "
-        "discussion strictly grounded in <book_notes>. Keep natural two-host banter without fluff."
-    )
-
-    system_prompt = (
-        "You are editing one act of a two-host literary podcast script so the complete episode "
-        "fits its exact duration character budget.\n"
-        f"{lang_directive}\n"
-        "Hosts:\n"
-        f"- host_a ({host_a.name}, {PODCAST_HOST_A_ARCHETYPE}): {host_a.personality}\n"
-        f"- host_b ({host_b.name}, {PODCAST_HOST_B_ARCHETYPE}): {host_b.personality}\n"
-        f"TASK: {action_label} this act's dialogue.\n"
-        f"{instruction}\n"
-        "- Both host_a and host_b MUST keep speaking.\n"
-        "- Keep JSON keys strictly in English. Return ONLY valid JSON:\n"
-        '{"turns": [{"host": "host_a", "text": "Spoken dialogue turn.", "delivery": "warm"}]}'
-    )
-    if correction_feedback:
-        system_prompt += (
-            "\nCORRECTION ATTEMPT:\n"
-            f"{correction_feedback}\n"
-            "Return ONLY the complete adjusted JSON object, with no prose and no Markdown "
-            "fences. Preserve every turn's host and the required length; close every brace "
-            "and bracket and do not stop early."
-        )
-
-    user_content = (
-        f"Episode Title: {outline.title} ({preset_spec.preset}, {preset_spec.label})\n"
-        f"Act {act.act_index + 1} of {len(outline.acts)}: {act.title}\n"
-        f"COMPLETE EPISODE Character Budget (all acts combined): {episode_min_chars} to {episode_max_chars} chars.\n"
-        f"Other acts already total: {other_acts_chars} chars.\n"
-        f"Current length of THIS act: {current_chars} chars.\n"
-        f"REQUIRED new length for THIS act: strictly between {target_min_chars} and {target_max_chars} spoken chars.\n\n"
-        "<current_act_turns>\n"
-        f"{json.dumps({'turns': current_turns}, ensure_ascii=False)}\n"
-        "</current_act_turns>\n\n"
-        "<book_notes>\n"
-        f"{book_brief}\n"
-        "</book_notes>\n\n"
-        "Return the adjusted act dialogue JSON now."
-    )
-
-    raw = sarvam_client.run_text_completion(
-        system_prompt=system_prompt,
-        user_content=user_content,
-        max_tokens=max_tokens or min(sarvam_client.max_tokens, DIALOGUE_MAX_TOKENS),
-    )
-    try:
-        return _parse_act_turns_json(raw, act_index=act.act_index, act_title=act.title)
-    except PodcastScriptValidationError as exc:
-        raise _DialogueAttemptError(str(exc), raw) from exc
-
-
-def _build_adjust_correction_feedback(
-    error: Exception,
-    *,
-    act: EpisodeOutlineAct,
-    direction: str,
-    current_turns: list[dict[str, str | None]],
-    target_min_chars: int,
-    target_max_chars: int,
-    episode_min_chars: int,
-    episode_max_chars: int,
-    other_acts_chars: int,
-    truncated_like: bool,
-) -> str:
-    reason_text = " ".join((getattr(error, "message", None) or str(error)).split())[:500]
-    truncation_note = (
-        "The previous response appears to have been truncated or left unclosed; "
-        "finish the complete JSON object instead of returning a fragment."
-        if truncated_like
-        else "The previous response was complete JSON but failed dialogue validation."
-    )
-    return (
-        f"The previous length-adjustment response for act {act.act_index + 1} could not be "
-        f"used: {reason_text}\n"
-        f"{truncation_note}\n"
-        "Return ONLY one complete JSON object for this act with this exact shape:\n"
-        '{"turns": [{"host": "host_a", "text": "Spoken dialogue turn.", "delivery": "warm"}]}\n'
-        "Requirements:\n"
-        f"- Adjust the same act ({act.title}) to the required length; do not change its scope.\n"
-        f"- Direction: {direction.upper()}. Required length for this act: strictly between "
-        f"{target_min_chars} and {target_max_chars} characters.\n"
-        f"- Other acts already total: {other_acts_chars} characters; complete episode budget: "
-        f"{episode_min_chars}-{episode_max_chars} characters.\n"
-        f"- Current length of this act: {_act_dialogue_char_count(current_turns)} characters.\n"
-        "- Keep both hosts speaking and preserve plot, themes, and natural two-host banter.\n"
-        "- Do not delete the act or end abruptly. Include every turn and do not stop early.\n"
-        "- If the previous response was truncated, finish the complete JSON object.\n"
-        "- No prose, no Markdown fences, no comments, no trailing commas; close every brace "
-        "and bracket."
-    )
-
-
-def _adjust_act_dialogue_with_repair(
+def _tighten_act_once(
     sarvam_client: SarvamClient,
     *,
     book_brief: str,
     outline: EpisodeOutline,
     act: EpisodeOutlineAct,
     current_turns: list[dict[str, str | None]],
-    direction: str,
+    direction: Literal["shorten", "expand"],
     target_min_chars: int,
     target_max_chars: int,
     episode_min_chars: int,
     episode_max_chars: int,
     other_acts_chars: int,
-    duration_preset: DurationPreset,
     language_code: str,
     hosts: tuple[PodcastHostSpec, PodcastHostSpec],
-) -> list[dict[str, str | None]]:
-    """Length-adjust one act with the same bounded repair guarantees."""
-    feedback: str | None = None
-    max_tokens: int | None = None
-    last_error: Exception | None = None
-    last_raw = ""
-    last_truncated = False
-    last_reason = ""
-    max_attempts = MAX_DIALOGUE_CORRECTION_ATTEMPTS + 1
-    context_label = f"act {act.act_index + 1} length adjustment"
-    initial_max_tokens = min(sarvam_client.max_tokens, DIALOGUE_MAX_TOKENS)
-
-    for attempt in range(max_attempts):
-        try:
-            return adjust_act_dialogue_length(
+) -> list[dict[str, str | None]] | None:
+    """Single bounded evidence-based edit for one act; returns None if invalid."""
+    spec = get_language_spec(language_code)
+    lang_directive = build_response_language_instruction(spec.code)
+    host_a, host_b = hosts
+    current_chars = _act_dialogue_char_count(current_turns)
+    action = "SHORTEN" if direction == "shorten" else "EXPAND"
+    guidance = (
+        "Tighten phrasing and cut repetition while keeping ALL key story beats, themes, "
+        "character analysis, and natural two-host back-and-forth. Do NOT end abruptly."
+        if direction == "shorten"
+        else "Deepen literary analysis, follow-up questions, and character/theme exploration "
+        "grounded strictly in <book_notes>. Keep both hosts conversing naturally."
+    )
+    system_prompt = (
+        "You are editing one act of a two-host literary podcast script to match its target budget.\n"
+        f"{lang_directive}\n"
+        f"- host_a ({host_a.name}, {PODCAST_HOST_A_ARCHETYPE}): {host_a.personality}\n"
+        f"- host_b ({host_b.name}, {PODCAST_HOST_B_ARCHETYPE}): {host_b.personality}\n"
+        f"TASK: {action} this act.\n{guidance}\n"
+        "- Both host_a and host_b MUST speak.\n"
+        "- Keep JSON keys strictly in English. Return ONLY valid JSON:\n"
+        '{"turns": [{"host": "host_a", "text": "...", "delivery": "warm"}]}'
+    )
+    user_content = (
+        f"Episode: {outline.title} | Act {act.act_index + 1} of {len(outline.acts)}: {act.title}\n"
+        f"COMPLETE EPISODE Budget: {episode_min_chars}–{episode_max_chars} chars.\n"
+        f"Other acts total: {other_acts_chars} chars.\n"
+        f"Current act length: {current_chars} chars.\n"
+        f"TARGET new length for THIS act: {target_min_chars}–{target_max_chars} chars.\n\n"
+        "<current_act_turns>\n"
+        f"{json.dumps({'turns': current_turns}, ensure_ascii=False)}\n"
+        "</current_act_turns>\n\n"
+        "<book_notes>\n"
+        f"{book_brief}\n"
+        "</book_notes>\n\n"
+        "Return ONLY the adjusted act dialogue JSON."
+    )
+    try:
+        raw = sarvam_client.run_text_completion(
+            system_prompt=system_prompt,
+            user_content=user_content,
+            max_tokens=min(sarvam_client.max_tokens, DIALOGUE_MAX_TOKENS),
+        )
+        classified = classify_json_response(raw)
+        if classified.kind == "repairable_syntax":
+            parsed = _repair_json_syntax(
                 sarvam_client,
-                book_brief=book_brief,
-                outline=outline,
-                act=act,
-                current_turns=current_turns,
-                direction=direction,
-                target_min_chars=target_min_chars,
-                target_max_chars=target_max_chars,
-                episode_min_chars=episode_min_chars,
-                episode_max_chars=episode_max_chars,
-                other_acts_chars=other_acts_chars,
-                duration_preset=duration_preset,
-                language_code=language_code,
-                hosts=hosts,
-                correction_feedback=feedback,
-                max_tokens=max_tokens,
+                raw_invalid=raw,
+                context_label=f"act {act.act_index + 1} length edit",
+                schema_hint='{"turns": [{"host": "host_a", "text": "...", "delivery": "..."}]}',
             )
-        except _DialogueAttemptError as exc:
-            last_error = exc
-            last_raw = exc.raw
-            last_truncated, last_reason = _classify_dialogue_response(exc.raw)
-            effective_max = max_tokens if max_tokens is not None else initial_max_tokens
-            if attempt + 1 >= max_attempts:
-                _log_dialogue_repair_exhausted(
-                    context_label=context_label,
-                    raw=last_raw,
-                    max_tokens=effective_max,
-                    truncated_like=last_truncated,
-                    reason=last_reason,
-                )
-                break
-            feedback = _build_adjust_correction_feedback(
-                exc,
-                act=act,
-                direction=direction,
-                current_turns=current_turns,
-                target_min_chars=target_min_chars,
-                target_max_chars=target_max_chars,
-                episode_min_chars=episode_min_chars,
-                episode_max_chars=episode_max_chars,
-                other_acts_chars=other_acts_chars,
-                truncated_like=last_truncated,
-            )
-            max_tokens = _next_dialogue_max_tokens(
-                sarvam_client, max_tokens, truncated_like=last_truncated
-            )
-            logger.warning(
-                "Act length-adjustment regeneration required (attempt=%d/%d, act=%d, "
-                "truncated_like=%s, reason=%s, next_max_tokens=%d)",
-                attempt + 1,
-                max_attempts,
-                act.act_index + 1,
-                last_truncated,
-                last_reason,
-                max_tokens,
-            )
-        except SarvamServiceError as exc:
-            message = str(exc).lower()
-            if not any(
-                token in message
-                for token in ("truncat", "empty completion", "output token limit")
-            ):
-                raise
-            last_error = exc
-            last_truncated, last_reason = True, str(exc)
-            effective_max = max_tokens if max_tokens is not None else initial_max_tokens
-            if attempt + 1 >= max_attempts:
-                _log_dialogue_repair_exhausted(
-                    context_label=context_label,
-                    raw="",
-                    max_tokens=effective_max,
-                    truncated_like=True,
-                    reason=last_reason,
-                )
-                break
-            feedback = _build_adjust_correction_feedback(
-                exc,
-                act=act,
-                direction=direction,
-                current_turns=current_turns,
-                target_min_chars=target_min_chars,
-                target_max_chars=target_max_chars,
-                episode_min_chars=episode_min_chars,
-                episode_max_chars=episode_max_chars,
-                other_acts_chars=other_acts_chars,
-                truncated_like=True,
-                reason=last_reason,
-            )
-            max_tokens = _next_dialogue_max_tokens(
-                sarvam_client, max_tokens, truncated_like=True
-            )
-            logger.warning(
-                "Act length-adjustment regeneration required after truncation/empty "
-                "(attempt=%d/%d, act=%d, next_max_tokens=%d)",
-                attempt + 1,
-                max_attempts,
-                act.act_index + 1,
-                max_tokens,
-            )
+            candidate = _parse_act_turns_value(parsed, act_index=act.act_index, act_title=act.title)
+        else:
+            candidate = _parse_act_turns_json(raw, act_index=act.act_index, act_title=act.title)
+        _validate_single_act(candidate, act_index=act.act_index, language_code=language_code)
+        return candidate
+    except (PodcastScriptValidationError, SarvamServiceError):
+        return None
 
-    assert last_error is not None
-    raise last_error
+
+# ---------------------------------------------------------------------------
+# Final assembly, validation & atomic persistence
+# ---------------------------------------------------------------------------
 
 
 def assemble_and_validate_script(
@@ -1870,6 +1501,7 @@ def assemble_and_validate_script(
     duration_preset: DurationPreset,
     language_code: str,
     hosts: tuple[PodcastHostSpec, PodcastHostSpec],
+    chars_per_minute: float | None = None,
 ) -> PodcastScriptSchema:
     """Assemble and strictly validate a complete canonical PodcastScriptSchema."""
     preset_spec = get_duration_preset_spec(duration_preset)
@@ -1884,21 +1516,6 @@ def assemble_and_validate_script(
             f"Preset '{preset_spec.preset}' requires exactly {preset_spec.act_count} acts."
         )
 
-    metadata_problems = _outline_metadata_problems(outline)
-    if len(outline.title) > 500:
-        metadata_problems.append(
-            f"Episode title is {len(outline.title)} characters; the schema limit is 500."
-        )
-    if len(outline.description) > 1500:
-        metadata_problems.append(
-            f"Episode description is {len(outline.description)} characters; "
-            f"the schema limit is 1500."
-        )
-    if metadata_problems:
-        raise PodcastScriptValidationError(
-            "Episode outline metadata exceeds schema limits: " + " ".join(metadata_problems)
-        )
-
     acts: list[PodcastActSchema] = []
     all_turns: list[PodcastTurnSchema] = []
     seen_roles: set[str] = set()
@@ -1907,10 +1524,19 @@ def assemble_and_validate_script(
     for act_outline, raw_turns in zip(outline.acts, raw_acts_turns, strict=True):
         if not act_outline.title.strip():
             raise PodcastScriptValidationError(f"Act {act_outline.act_index + 1} is missing a title.")
+        if len(act_outline.title) > ACT_TITLE_MAX_CHARS:
+            raise PodcastScriptValidationError(
+                f"Act {act_outline.act_index + 1} title exceeds {ACT_TITLE_MAX_CHARS} chars."
+            )
+        if len(act_outline.summary) > ACT_SUMMARY_MAX_CHARS:
+            raise PodcastScriptValidationError(
+                f"Act {act_outline.act_index + 1} summary exceeds {ACT_SUMMARY_MAX_CHARS} chars."
+            )
         if not raw_turns:
             raise PodcastScriptValidationError(
                 f"Act {act_outline.act_index + 1} ('{act_outline.title}') has no dialogue."
             )
+
         act_turns: list[PodcastTurnSchema] = []
         for turn_data in raw_turns:
             role_raw = (turn_data.get("host") or "").strip().lower()
@@ -1964,7 +1590,11 @@ def assemble_and_validate_script(
     total_chars = len(full_dialogue)
     total_words = len(full_dialogue.split())
 
-    min_chars, max_chars = get_target_char_bounds(preset_spec, spec.code)
+    min_chars, max_chars = get_target_char_bounds(
+        preset_spec,
+        spec.code,
+        chars_per_minute=chars_per_minute,
+    )
     if total_chars < min_chars or total_chars > max_chars:
         raise PodcastScriptValidationError(
             f"Script length ({total_chars} chars) is outside valid bounds "
@@ -1978,7 +1608,11 @@ def assemble_and_validate_script(
             f"({spec.code}); target script share was {script_share:.2f}."
         )
 
-    estimated_seconds = estimate_duration_seconds(total_chars, spec.code)
+    estimated_seconds = estimate_duration_seconds(
+        total_chars,
+        spec.code,
+        chars_per_minute=chars_per_minute,
+    )
 
     return PodcastScriptSchema(
         title=outline.title,
@@ -2015,14 +1649,7 @@ def persist_validated_script(
     script: PodcastScriptSchema,
     next_status: str | None = None,
 ) -> list[PodcastSegment]:
-    """Atomically persist validated script JSON and upsert ordered PodcastSegment rows.
-
-    Preserves existing segment rows (and ready audio keys) when text & speaker match,
-    resets changed segments to pending, removes stale trailing segments on shorter
-    regenerations, syncs `progress_current` / `progress_total`, optionally advances
-    `episode.status` in the same transaction, and prevents duplicates via the unique
-    `(episode_id, segment_index)` constraint.
-    """
+    """Atomically persist validated script JSON and upsert ordered PodcastSegment rows."""
     flattened_turns = [turn for act in script.acts for turn in act.turns]
     existing_segments = {
         seg.segment_index: seg
@@ -2094,16 +1721,21 @@ def persist_validated_script(
         raise
 
 
+# ---------------------------------------------------------------------------
+# Draft caching & resumable high-level orchestration
+# ---------------------------------------------------------------------------
+
+
 def _draft_fingerprint(
     *,
-    full_book_text: str,
+    notes_cache_key: str,
     preset: DurationPreset,
     language_code: str,
     host_pair_key: str,
     brief_seed: str,
 ) -> str:
     payload = json.dumps(
-        [full_book_text, preset, language_code, host_pair_key, brief_seed],
+        [notes_cache_key, preset, language_code, host_pair_key, brief_seed],
         ensure_ascii=False,
         sort_keys=True,
     )
@@ -2115,20 +1747,31 @@ def _outline_to_dict(outline: EpisodeOutline) -> dict[str, Any]:
         "title": outline.title,
         "description": outline.description,
         "acts": [
-            {"act_index": act.act_index, "title": act.title, "summary": act.summary}
+            {
+                "act_index": act.act_index,
+                "title": act.title,
+                "summary": act.summary,
+                "objective": act.objective,
+                "key_elements": list(act.key_elements),
+                "depth": act.depth,
+                "target_chars_min": act.target_chars_min,
+                "target_chars_max": act.target_chars_max,
+                "target_turns_min": act.target_turns_min,
+                "target_turns_max": act.target_turns_max,
+            }
             for act in outline.acts
         ],
     }
 
 
 def _load_script_draft(
-    db: Session,
     *,
     episode: PodcastEpisode,
     fingerprint: str,
     preset_spec: DurationPresetSpec,
+    language_code: str,
+    chars_per_minute: float | None = None,
 ) -> tuple[str, EpisodeOutline, list[list[dict[str, str | None]]]] | None:
-    """Load a validated scripting draft, or return None if it is unusable."""
     raw = episode.draft_generation_json
     if not raw:
         return None
@@ -2136,7 +1779,7 @@ def _load_script_draft(
         data = json.loads(raw)
     except (TypeError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("version") != 1:
+    if not isinstance(data, dict) or data.get("version") not in (1, DRAFT_VERSION):
         return None
     if data.get("fingerprint") != fingerprint:
         return None
@@ -2148,24 +1791,30 @@ def _load_script_draft(
     if not isinstance(outline_raw, dict) or not isinstance(acts_raw, list):
         return None
     try:
-        outline = _validate_outline_payload(outline_raw, preset_spec)
+        outline = _validate_outline_payload(
+            outline_raw,
+            preset_spec,
+            language_code,
+            chars_per_minute=chars_per_minute,
+        )
     except PodcastScriptValidationError:
         return None
-    if not acts_raw or len(acts_raw) > len(outline.acts):
+    if len(acts_raw) > len(outline.acts):
         return None
     acts: list[list[dict[str, str | None]]] = []
     for idx, act_turns in enumerate(acts_raw):
         if not isinstance(act_turns, list):
             return None
         try:
-            cleaned = _parse_act_turns_value(
-                {"turns": act_turns},
-                act_index=idx,
-                act_title=outline.acts[idx].title,
+            acts.append(
+                _parse_act_turns_value(
+                    {"turns": act_turns},
+                    act_index=idx,
+                    act_title=outline.acts[idx].title,
+                )
             )
         except PodcastScriptValidationError:
             return None
-        acts.append(cleaned)
     return brief, outline, acts
 
 
@@ -2174,13 +1823,15 @@ def _save_script_draft(
     *,
     episode: PodcastEpisode,
     fingerprint: str,
+    notes_cache_key: str,
     brief: str,
     outline: EpisodeOutline,
     acts: list[list[dict[str, str | None]]],
 ) -> None:
+    episode.notes_cache_key = notes_cache_key
     episode.draft_generation_json = json.dumps(
         {
-            "version": 1,
+            "version": DRAFT_VERSION,
             "fingerprint": fingerprint,
             "brief": brief,
             "outline": _outline_to_dict(outline),
@@ -2205,7 +1856,7 @@ def generate_and_persist_podcast_script(
     episode: PodcastEpisode | None = None,
     increment_attempt: bool = True,
 ) -> tuple[PodcastEpisode, PodcastScriptSchema, list[PodcastSegment]]:
-    """High-level entry point combining eligibility, generation, validation, and persistence."""
+    """Orchestrate budget-first, act-by-act, resumable podcast script generation."""
     book, _ = assert_podcast_eligible(
         db,
         book_id=book_id,
@@ -2216,6 +1867,18 @@ def generate_and_persist_podcast_script(
     spec = get_language_spec(language_code)
     hosts = resolve_podcast_hosts(spec.code, model=settings.sarvam_tts_model)
     pair_key = get_podcast_host_pair_key(hosts)
+    source_text = _extract_book_text_str(full_book_text)
+    cpm = calibrate_chars_per_minute(
+        db,
+        language_code=spec.code,
+        host_pair_key=pair_key,
+    )
+    notes_cache_key = _compute_notes_cache_key(
+        book_id=book.id,
+        source_text=source_text,
+        response_language=spec.code,
+        model_hint=settings.sarvam_model,
+    )
 
     if episode is None:
         episode = db.scalar(
@@ -2233,6 +1896,7 @@ def generate_and_persist_podcast_script(
             duration_preset=preset_spec.preset,
             language_code=spec.code,
             host_pair_key=pair_key,
+            notes_cache_key=notes_cache_key,
             status="scripting",
         )
         db.add(episode)
@@ -2249,25 +1913,31 @@ def generate_and_persist_podcast_script(
     try:
         draft_enabled = episode.script_json is None
         fingerprint = _draft_fingerprint(
-            full_book_text=full_book_text,
+            notes_cache_key=notes_cache_key,
             preset=preset_spec.preset,
             language_code=spec.code,
             host_pair_key=pair_key,
             brief_seed=precomputed_brief or "",
         )
-        draft: tuple[str, EpisodeOutline, list[list[dict[str, str | None]]]] | None = None
-        if draft_enabled:
-            draft = _load_script_draft(
-                db,
+        draft = (
+            _load_script_draft(
                 episode=episode,
                 fingerprint=fingerprint,
                 preset_spec=preset_spec,
+                language_code=spec.code,
+                chars_per_minute=cpm,
             )
+            if draft_enabled
+            else None
+        )
+
         if draft is not None:
             brief, outline, raw_acts_turns = draft
             logger.info(
-                "Resuming podcast scripting from %d completed act(s).",
+                "Resuming podcast script draft (episode_id=%s, completed_acts=%d/%d)",
+                episode.id,
                 len(raw_acts_turns),
+                len(outline.acts),
             )
         else:
             brief = (
@@ -2275,7 +1945,7 @@ def generate_and_persist_podcast_script(
                 if precomputed_brief and precomputed_brief.strip()
                 else generate_book_brief(
                     sarvam_client,
-                    text=full_book_text,
+                    text=source_text,
                     title=book.title,
                     author=book.author,
                     response_language=spec.code,
@@ -2289,6 +1959,7 @@ def generate_and_persist_podcast_script(
                 duration_preset=preset_spec.preset,
                 language_code=spec.code,
                 hosts=hosts,
+                chars_per_minute=cpm,
             )
             raw_acts_turns = []
             if draft_enabled:
@@ -2296,21 +1967,21 @@ def generate_and_persist_podcast_script(
                     db,
                     episode=episode,
                     fingerprint=fingerprint,
+                    notes_cache_key=notes_cache_key,
                     brief=brief,
                     outline=outline,
                     acts=[],
                 )
 
-        draft_brief = brief
-        draft_outline = outline
-        draft_acts = list(raw_acts_turns)
+        # Generate any remaining acts one by one, saving each valid act immediately.
         prior_tail: list[PodcastTurnSchema] = []
+        prior_summary: str | None = None
         chars_used_so_far = 0
         for act_index, act in enumerate(outline.acts):
             if act_index < len(raw_acts_turns):
                 turns = raw_acts_turns[act_index]
             else:
-                turns = _generate_act_dialogue_with_repair(
+                turns = _generate_act_with_budget_guard(
                     sarvam_client,
                     book_brief=brief,
                     book_title=book.title,
@@ -2320,25 +1991,29 @@ def generate_and_persist_podcast_script(
                     language_code=spec.code,
                     hosts=hosts,
                     previous_act_tail=prior_tail,
+                    previous_act_summary=prior_summary,
                     chars_used_so_far=chars_used_so_far,
+                    chars_per_minute=cpm,
                 )
                 raw_acts_turns.append(turns)
-                draft_acts = list(raw_acts_turns)
                 if draft_enabled:
                     _save_script_draft(
                         db,
                         episode=episode,
                         fingerprint=fingerprint,
-                        brief=draft_brief,
-                        outline=draft_outline,
-                        acts=draft_acts,
+                        notes_cache_key=notes_cache_key,
+                        brief=brief,
+                        outline=outline,
+                        acts=raw_acts_turns,
                     )
+
             chars_used_so_far += _act_dialogue_char_count(turns) + (1 if act_index > 0 else 0)
+            prior_summary = act.summary
             prior_tail = [
                 PodcastTurnSchema(
                     index=0,
                     act_index=act.act_index,
-                    section_title=act.title if len(act.title) <= 255 else f"Act {act.act_index + 1}",
+                    section_title=act.title[:ACT_TITLE_MAX_CHARS],
                     host=t["host"],  # type: ignore[arg-type]
                     host_name=hosts[0].name if t["host"] == "host_a" else hosts[1].name,
                     speaker_id=hosts[0].speaker if t["host"] == "host_a" else hosts[1].speaker,
@@ -2347,11 +2022,15 @@ def generate_and_persist_podcast_script(
                 for t in turns[-2:]
             ]
 
-        min_chars, max_chars = get_target_char_bounds(preset_spec, spec.code)
+        # Validate complete episode; if slightly outside bounds, run bounded
+        # evidence-based single-act edits (accepting useful partial reductions).
+        min_chars, max_chars = get_target_char_bounds(
+            preset_spec,
+            spec.code,
+            chars_per_minute=cpm,
+        )
         script: PodcastScriptSchema | None = None
-        length_correction_attempts = 0
-        summary_correction_attempts = 0
-        while script is None:
+        for adjust_attempt in range(MAX_LENGTH_CORRECTION_ATTEMPTS + 1):
             try:
                 script = assemble_and_validate_script(
                     outline=outline,
@@ -2359,76 +2038,40 @@ def generate_and_persist_podcast_script(
                     duration_preset=preset_spec.preset,
                     language_code=spec.code,
                     hosts=hosts,
+                    chars_per_minute=cpm,
                 )
                 break
             except PodcastScriptValidationError as val_exc:
-                metadata_problems = _outline_metadata_problems(outline)
-                if metadata_problems:
-                    if summary_correction_attempts >= MAX_SUMMARY_CORRECTION_ATTEMPTS:
-                        raise val_exc
-                    summary_correction_attempts += 1
-                    logger.warning(
-                        "Podcast act metadata exceeds schema limits; running bounded summary "
-                        "correction (attempt=%d/%d): %s",
-                        summary_correction_attempts,
-                        MAX_SUMMARY_CORRECTION_ATTEMPTS,
-                        " | ".join(metadata_problems),
-                    )
-                    corrected_outline = _correct_outline_metadata(
-                        sarvam_client,
-                        outline=outline,
-                        book_brief=brief,
-                        book_title=book.title,
-                        book_author=book.author,
-                        duration_preset=preset_spec.preset,
-                        language_code=spec.code,
-                        hosts=hosts,
-                    )
-                    if corrected_outline is None:
-                        continue
-                    outline = corrected_outline
-                    continue
-
                 is_length_error = "Script length (" in val_exc.message
-                if (
-                    not is_length_error
-                    or length_correction_attempts >= MAX_LENGTH_CORRECTION_ATTEMPTS
-                ):
+                if not is_length_error or adjust_attempt >= MAX_LENGTH_CORRECTION_ATTEMPTS:
                     raise
 
-                length_correction_attempts += 1
-                total_chars = len(
-                    " ".join(
-                        (t.get("text") or "").strip()
-                        for act_turns in raw_acts_turns
-                        for t in act_turns
-                    )
-                )
-                direction = "shorten" if total_chars > max_chars else "expand"
                 act_lengths = [_act_dialogue_char_count(at) for at in raw_acts_turns]
+                total_chars = sum(act_lengths) + max(0, len(act_lengths) - 1)
+                direction: Literal["shorten", "expand"] = (
+                    "shorten" if total_chars > max_chars else "expand"
+                )
+                # Pick act with largest excess over its pre-allocated target (or shortest when expanding).
                 target_idx = (
-                    max(range(len(act_lengths)), key=lambda i: act_lengths[i])
+                    max(
+                        range(len(act_lengths)),
+                        key=lambda i: act_lengths[i] - (outline.acts[i].target_chars_max or 0),
+                    )
                     if direction == "shorten"
                     else min(range(len(act_lengths)), key=lambda i: act_lengths[i])
                 )
                 other_chars = sum(
                     length for idx, length in enumerate(act_lengths) if idx != target_idx
                 ) + max(0, len(act_lengths) - 1)
-                safe_min = max(1, min_chars - other_chars)
-                safe_max = max(safe_min, max_chars - other_chars)
+                margin = max(20, int((max_chars - min_chars) * 0.04))
+                if direction == "shorten":
+                    safe_min = max(1, min_chars - other_chars)
+                    safe_max = max(safe_min, max_chars - other_chars - margin)
+                else:
+                    safe_min = max(1, min_chars - other_chars + margin)
+                    safe_max = max(safe_min, max_chars - other_chars)
 
-                logger.info(
-                    "Podcast script length outside bounds; running bounded %s pass "
-                    "(attempt=%d/%d, total_chars=%d, bounds=[%d,%d], act_index=%d)",
-                    direction,
-                    length_correction_attempts,
-                    MAX_LENGTH_CORRECTION_ATTEMPTS,
-                    total_chars,
-                    min_chars,
-                    max_chars,
-                    target_idx,
-                )
-                raw_acts_turns[target_idx] = _adjust_act_dialogue_with_repair(
+                candidate = _tighten_act_once(
                     sarvam_client,
                     book_brief=brief,
                     outline=outline,
@@ -2440,19 +2083,53 @@ def generate_and_persist_podcast_script(
                     episode_min_chars=min_chars,
                     episode_max_chars=max_chars,
                     other_acts_chars=other_chars,
-                    duration_preset=preset_spec.preset,
                     language_code=spec.code,
                     hosts=hosts,
                 )
-                draft_acts = list(raw_acts_turns)
-                if draft_enabled:
-                    _save_script_draft(
-                        db,
-                        episode=episode,
-                        fingerprint=fingerprint,
-                        brief=draft_brief,
-                        outline=draft_outline,
-                        acts=draft_acts,
+                if candidate is None:
+                    logger.warning(
+                        "Episode %s adjustment returned invalid output; keeping original act %d",
+                        direction,
+                        target_idx + 1,
+                    )
+                    continue
+
+                before_len = act_lengths[target_idx]
+                after_len = _act_dialogue_char_count(candidate)
+                # Evidence-based gate: accept ANY strictly improved valid replacement
+                # (never discard a helpful partial reduction like 4544 -> 3600!).
+                improved = (
+                    after_len < before_len
+                    if direction == "shorten"
+                    else after_len > before_len
+                )
+                if improved:
+                    logger.info(
+                        "Accepted evidence-based %s edit on act %d (%d -> %d chars, delta=%d)",
+                        direction,
+                        target_idx + 1,
+                        before_len,
+                        after_len,
+                        after_len - before_len,
+                    )
+                    raw_acts_turns[target_idx] = candidate
+                    if draft_enabled:
+                        _save_script_draft(
+                            db,
+                            episode=episode,
+                            fingerprint=fingerprint,
+                            notes_cache_key=notes_cache_key,
+                            brief=brief,
+                            outline=outline,
+                            acts=raw_acts_turns,
+                        )
+                else:
+                    logger.info(
+                        "Rejected non-improving %s edit on act %d (%d -> %d chars)",
+                        direction,
+                        target_idx + 1,
+                        before_len,
+                        after_len,
                     )
 
         assert script is not None
