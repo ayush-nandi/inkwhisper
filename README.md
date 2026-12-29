@@ -1,170 +1,184 @@
 <div align="center">
-  <img src="frontend/public/favicon.svg" alt="InkWhisper logo" width="48" height="48" />
+  <img src="frontend/public/favicon.svg" alt="InkWhisper logo" width="52" height="52" />
   <h1>InkWhisper</h1>
-  <p><strong>Read, understand, revisit, and experience your books with an intelligent reading companion.</strong></p>
+  <p><strong>Your books, brought to life — read EPUB &amp; PDF books, talk through them hands-free, generate spoiler-safe recaps, and turn finished books into two-host podcasts.</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/React-19-20211F?style=flat-square&logo=react&logoColor=F5F1E8" alt="React 19" />
-    <img src="https://img.shields.io/badge/TypeScript-6-20211F?style=flat-square&logo=typescript&logoColor=F5F1E8" alt="TypeScript 6" />
-    <img src="https://img.shields.io/badge/Vite-8-20211F?style=flat-square&logo=vite&logoColor=F5F1E8" alt="Vite 8" />
+    <img src="https://img.shields.io/badge/Sarvam%20AI-105B%20%7C%20Bulbul%20v4%20%7C%20Saaras%20v4-A6382D?style=flat-square" alt="Sarvam AI" />
+    <img src="https://img.shields.io/badge/LiveKit-Cloud%20%26%20Agents%201.9-20211F?style=flat-square" alt="LiveKit" />
+    <img src="https://img.shields.io/badge/React-19%20%7C%20TypeScript%206-20211F?style=flat-square&logo=react&logoColor=F5F1E8" alt="React 19" />
     <img src="https://img.shields.io/badge/FastAPI-0.168-A6382D?style=flat-square&logo=fastapi&logoColor=F5F1E8" alt="FastAPI" />
-    <img src="https://img.shields.io/badge/PostgreSQL-SQLAlchemy%202-20211F?style=flat-square&logo=postgresql&logoColor=F5F1E8" alt="PostgreSQL" />
-    <img src="https://img.shields.io/badge/Supabase-Auth%20%26%20Storage-20211F?style=flat-square&logo=supabase&logoColor=F5F1E8" alt="Supabase" />
-    <img src="https://img.shields.io/badge/Sarvam%20AI-105B%20%26%20Bulbul%20v4-A6382D?style=flat-square" alt="Sarvam AI" />
+    <img src="https://img.shields.io/badge/Supabase-Auth%20%7C%20Postgres%20%7C%20Storage-20211F?style=flat-square&logo=supabase&logoColor=F5F1E8" alt="Supabase" />
   </p>
 </div>
 
-InkWhisper is a multilingual personal EPUB reading companion. Readers often pause a book for days or weeks, forget characters or subplots, hesitate to look things up for fear of spoilers, or finish a novel wishing they had someone to unpack it with. InkWhisper brings personal library management, distraction-free reading, spoiler-safe AI conversation, voice recaps, and two-host literary podcasts into a single editorial workspace.
+InkWhisper is a multilingual, spoiler-aware reading companion for **EPUB** and **text-based PDF** books. Pause a novel for weeks and catch up without spoiling the next chapter, ask questions aloud in a hands-free real-time voice conversation, read in Paper or Night mode, and unlock a full two-host literary podcast once you finish the book.
 
 ## Contents
 
+- [The Problem & Solution](#the-problem--solution)
 - [Features](#features)
-- [AI Podcast Studio](#ai-podcast-studio)
-- [Supported Languages](#supported-languages)
+- [Built with Sarvam AI](#built-with-sarvam-ai)
+- [Supported Formats & Languages](#supported-formats--languages)
 - [Technology Stack](#technology-stack)
-- [Architecture](#architecture)
+- [How InkWhisper Works](#how-inkwhisper-works)
 - [Project Structure](#project-structure)
 - [Local Development Setup](#local-development-setup)
 - [Environment Variables](#environment-variables)
 - [Database Migrations](#database-migrations)
-- [API Overview](#api-overview)
-- [Deployment](#deployment)
+- [Running Tests & Builds](#running-tests--builds)
+- [Deployment Overview](#deployment-overview)
 - [Security & Privacy](#security--privacy)
-- [Current Limitations](#current-limitations)
+- [Known Limitations](#known-limitations)
+- [Future Improvements](#future-improvements)
+- [Detailed Documentation](#detailed-documentation)
+- [Acknowledgements](#acknowledgements)
+
+## The Problem & Solution
+
+Reading long books across busy weeks breaks continuity:
+
+- **Lost context**: Readers pause mid-book and forget characters, relationships, and earlier events.
+- **Fear of spoilers**: Searching the web or asking a generic LLM almost always leaks plot twists and endings.
+- **Solitary reading**: Finishing a great book often leaves readers wishing they could unpack its themes in a natural conversation.
+- **Language barriers**: Readers reading in Indian languages — or reading in one language and preferring to discuss in another — are poorly served by English-only reading tools.
+
+**InkWhisper solves this by anchoring every AI feature to your persisted reading position.** Whether you read an EPUB (by exact CFI character offset) or a PDF (by exact page number), spoiler protection is enforced in code *before* passages are ranked or sent to the model. Text chat, passage explanations, Live Voice Mode, recaps, and Podcast Studio all share one grounded backend pipeline.
 
 ## Features
 
-| Area | What Is Implemented |
+| Capability | What Is Implemented |
 | --- | --- |
-| **Public Homepage** | Editorial landing page (`/`) introducing the reader, Book Companion, recaps, Podcast Studio, and supported languages with interactive Paper/Night, companion, and podcast previews. |
-| **Personal EPUB Library** | Authenticated email/password and Google sign-in via Supabase Auth, per-user `.epub` uploads with validation and automatic cover/metadata extraction, typographic cover fallbacks, search, Continue Reading highlight, and completion tracking. |
-| **Immersive Reader** | Paginated EPUB.js reader (`/reader/:bookId`) with Paper and Night themes (including dark-mode contrast enforcement over embedded EPUB colors), adjustable font size, keyboard navigation, nested Table of Contents drawer, and persistent EPUB CFI progress. |
-| **AI Book Companion** | Unified per-book conversation drawer combining grounded Q&A, spoiler-safe partial recaps, full-book recaps, passage questions (**Ask InkWhisper**: explain, translate, clarify, or custom prompt on selected text), and persistent response language selection. |
-| **Intelligent Recaps** | Spoiler-aware **Recap so far** strictly anchored to the saved EPUB CFI, optional **Voice recap** playback with a custom waveform player, and structured **Full-book recap** (overview, major events, characters, themes, ending) once reading progress reaches **98%**. |
-| **Multilingual Intelligence** | Automatic book language detection on upload (editable in the UI) kept independent from the chosen response language across chat, recaps, voice recaps, passage help, and podcasts. Original EPUB files are never modified. |
+| **Editorial Public Homepage** | Landing page (`/`) showcasing EPUB & PDF reading, interactive Paper/Night reader specimen, Book Companion & Live Voice previews, Podcast Studio preview, and supported languages. |
+| **Personal EPUB & PDF Library** | Supabase Auth (email/password + Google), drag-and-drop or file-picker uploads for `.epub` and `.pdf` (up to 50 MiB, 1,200 PDF pages), cover/metadata extraction, typographic cover fallbacks, search, Continue Reading highlight, and book deletion. |
+| **Native EPUB & PDF Readers** | Reflowable EPUB.js reader (`/reader/:bookId`) with Paper/Night themes (contrast enforcement over embedded book colors), font sizing, nested Contents drawer, and CFI progress. Native Mozilla PDF.js reader (`/pdf/:bookId`) preserving original page layout with jump-to-page, zoom, fit-to-width, text selection, and page progress. |
+| **Spoiler-Aware Book Companion** | Unified per-book conversation drawer combining grounded Q&A, passage actions (**Ask InkWhisper**: explain, translate, clarify, custom), partial recaps, full-book recaps, and independent book vs. response language settings. |
+| **Hands-Free Live Voice Mode** | Real-time two-way spoken conversation inside the Book Companion drawer, powered by **LiveKit Cloud** transport/turn-taking and **Sarvam Saaras v4** + **InkWhisper Book Companion (`sarvam-105b`)** + **Bulbul v4 Flash**. Supports barge-in interruptions, live partial/final transcripts, mic mute, and history sync with text chat. |
+| **Text & Voice Recaps** | Spoiler-safe **Recap so far** strictly anchored to saved reading progress, optional **Voice recap** playback with a custom waveform player (WAV), and structured **Full-book recap** (overview, major events, characters, themes, ending) unlocked at **98%** progress. |
+| **AI Podcast Studio** | Dedicated `/podcast/:bookId` workspace unlocked at **100%** reading progress. Generates multi-act, two-host conversations (**The Analyst** & **The Curious Reader**) in **Short** (`5–8 min`, 2 acts), **Medium** (`10–15 min`, 3 acts), or **Long** (`20–30 min`, 5 acts) formats across 11 languages, with budget-first act generation, resumable PostgreSQL drafts, private MP3 caching, synchronized transcript playback, `0.75×–2×` speed, `±15s` seeking, act navigation, and episode history. |
+| **Multilingual Intelligence** | Automatic book language detection from metadata and extracted text (editable in the UI) kept independent from the chosen AI response language without ever altering the original EPUB or PDF. |
 
-## AI Podcast Studio
+## Built with Sarvam AI
 
-Once a book's persisted reading progress reaches **100%**, InkWhisper unlocks a dedicated **Podcast Studio** (`/podcast/:bookId`), linked from both the Library card and the Book Companion.
+InkWhisper uses **three Sarvam AI products** directly in production code — each with a distinct role across reading, listening, and hands-free conversation. **LiveKit** provides WebRTC media transport, room dispatch, and agent session orchestration; **Sarvam AI** provides all language and speech intelligence.
 
-- **Two distinct hosts**: Every episode is a multi-act conversation between **The Analyst** (`host_a` — themes, symbolism, character development, motivations) and **The Curious Reader** (`host_b` — conversational follow-ups, respectful pushback, alternative perspectives), never a monologue summary.
-- **Three duration presets**:
-  - **Short** (`5–8 min`): 2 focused acts.
-  - **Medium** (`10–15 min`): 3 acts exploring motivations, motifs, and competing readings.
-  - **Long** (`20–30 min`): 5-act deep dive into arcs, subplots, twists, craft, and themes.
-- **Eleven languages & native voice pairs**: Uses verified dual-host speaker pairings on Sarvam `bulbul:v4-flash` (native `mp3` output, no FFmpeg dependency).
-- **Length budgeting & bounded recovery**: Prompts communicate whole-episode and per-act character budgets across acts; scripts landing slightly outside preset bounds trigger up to two targeted single-act shorten/expand passes before failing cleanly.
-- **Synchronized playback**: Custom playlist player with play/pause, previous/next turn, segment seek bar, `−15s`/`+15s` skipping across boundaries, playback speeds (`0.75×`, `1×`, `1.25×`, `1.5×`, `2×`), act jump pills, brief natural pauses between speakers, `localStorage` resume, and click-to-jump transcript synced to actual audio offsets.
-- **Persistent, resumable pipeline**: Job state, validated scripts, per-episode scripting drafts (`draft_generation_json`), segment statuses, and DB-backed leases (`locked_until`) survive browser closure. Audio segments and oversized-turn subchunks are cached privately under deterministic SHA-256 keys so retries never regenerate completed audio.
-- **Ordered playlist-manifest assembly**: Instead of raw binary MP3 concatenation (which risks ID3 boundary issues and missing seek headers without FFmpeg), finalized episodes store a verified private `podcast-episode-manifest-v1` JSON referencing ordered private MP3 objects with exact frame-measured durations.
-- **Episode history**: Reopen and replay previously generated episodes without regenerating audio; duplicate episodes for the same `(book, duration_preset, language_code, host_pair_key)` identity are prevented.
+| Sarvam Product | Model ID | API / Integration | Where InkWhisper Uses It | Why It Was Chosen |
+| --- | --- | --- | --- | --- |
+| **Sarvam LLM** | `sarvam-105b` | `POST https://api.sarvam.ai/v2/chat/completions` ([sarvam.py](backend/app/services/sarvam.py)) | Book Companion text chat, passage explain/translate/clarify, Live Voice Mode replies (`mode="voice"`), spoiler-safe partial recaps, structured full-book recaps, and Podcast Studio briefs/outlines/multi-act dialogue scripts | Strong multilingual comprehension across English and 10 Indian languages, reliable instruction-following with `reasoning_effort="none"` for low-latency replies, and grounded synthesis across ordered book chunks. |
+| **Sarvam Bulbul TTS** | `bulbul:v4-flash` | `POST https://api.sarvam.ai/text-to-speech` ([sarvam_tts.py](backend/app/services/sarvam_tts.py)) & `livekit.plugins.sarvam.TTS` ([agent.py](voice_agent/agent.py)) | Spoken voice recaps (WAV), Podcast Studio dual-host episodes (native MP3 across 22 verified personas), and Live Voice Mode spoken responses (single consistent voice per session) | Natural Indian-language prosody, native MP3 output for FFmpeg-free podcast assembly, and low-latency streaming synthesis for real-time voice conversations. |
+| **Sarvam Saaras STT** | `saaras:v4` | Realtime WebSocket via `livekit.plugins.sarvam.STTRealtime` ([agent.py](voice_agent/agent.py)) | Live Voice Mode hands-free speech recognition (`stream_type="fast"`, server-side VAD with `vad=None`) | Low-latency streaming transcripts with server-side voice activity detection, enabling responsive turn-taking and natural barge-in interruptions for English and Indian languages. |
 
-> [!NOTE]
-> The **98%** completion threshold for full-book recaps/chat and the **100%** completion threshold for Podcast Studio are configured independently (`BOOK_COMPLETION_THRESHOLD_PERCENT` and `PODCAST_COMPLETION_THRESHOLD_PERCENT`).
+### How Sarvam Products Work Together
 
-## Supported Languages
+1. **Reading & text Q&A**: `sarvam-105b` grounds answers strictly in retrieved passages before your saved EPUB CFI or PDF page boundary.
+2. **Catching up by ear**: `sarvam-105b` writes the spoiler-safe recap; `bulbul:v4-flash` turns it into cached WAV audio played in the custom waveform player.
+3. **Hands-free Live Voice Mode**: You speak into your mic → `saaras:v4` streams realtime transcripts over LiveKit WebRTC → FastAPI runs the authoritative Book Companion using `sarvam-105b` in concise spoken prose (preserving spoiler rules and history) → `bulbul:v4-flash` speaks the reply back with natural interruption support.
+4. **Finishing a book (Podcast Studio)**: `sarvam-105b` builds a budget-first, multi-act dialogue script between *The Analyst* and *The Curious Reader*; `bulbul:v4-flash` synthesizes both native host voices into cached private MP3 segments assembled into an ordered playlist manifest.
 
-All 11 languages are centrally defined in [backend/app/core/languages.py](backend/app/core/languages.py) and shared across language detection, LLM prompts, Bulbul v4 Flash TTS, and Podcast Studio host pairs:
+See [docs/ai-and-sarvam-integration.md](docs/ai-and-sarvam-integration.md) for exact prompts, retry policies, caching, and budget allocation details.
 
-| Language | Native Name | Code | Podcast Hosts (Host A / Host B) |
-| --- | --- | --- | --- |
-| English | English | `en-IN` | Shubh / Aditi (`shubh_en_audiobook`, `aditi_en_stories`) |
-| Hindi | हिन्दी | `hi-IN` | Kavya / Manan (`kavya_hi_conversational`, `manan_hi_conversational`) |
-| Bengali | বাংলা | `bn-IN` | Roopa / Arnab (`roopa_bn_conversational`, `arnab_bn_conversation`) |
-| Gujarati | ગુજરાતી | `gu-IN` | Pooja / Bhavik (`pooja_gu_conversational`, `bhavik_gu_conversation`) |
-| Kannada | ಕನ್ನಡ | `kn-IN` | Chaitra / Prajwal (`chaitra_kn_narration`, `prajwal_kn_narration`) |
-| Malayalam | മലയാളം | `ml-IN` | Anagha / Midhun (`anagha_ml_companion`, `midhun_ml_companion`) |
-| Marathi | मराठी | `mr-IN` | Mrunal / Soham (`mrunal_mr_narration`, `soham_mr_narration`) |
-| Odia | ଓଡ଼ିଆ | `od-IN` | Debasish / Barsha (`debasish_or_narration`, `barsha_or_stories`) |
-| Punjabi | ਪੰਜਾਬੀ | `pa-IN` | Harpreet / Anand (`harpreet_pa_narration`, `anand_pa_conversation`) |
-| Tamil | தமிழ் | `ta-IN` | Meenakshi / Gokul (`meenakshi_ta_narration`, `gokul_ta_narration`) |
-| Telugu | తెలుగు | `te-IN` | Lavanya / Raviteja (`lavanya_te_narration`, `raviteja_te_narration`) |
+## Supported Formats & Languages
 
-> [!TIP]
-> Bulbul v4 Flash Odia speaker IDs use the `or` language tag internally while the API `language_code` is `od-IN`. This mapping is handled automatically in `languages.py`.
+- **Book formats**: `.epub` (reflowable EPUB.js reader, resilient to imperfect OPF/spine/nav files) and `.pdf` (native PDF.js reader, text extraction via `pypdf`). Scanned or image-only PDFs can be uploaded and read visually, while AI features are cleanly gated (`extraction_status="no_text"`).
+- **11 supported languages** defined centrally in [backend/app/core/languages.py](backend/app/core/languages.py):
+
+| Language | Native | Code | Default Voice (Recaps & Live Voice*) | Podcast Host Pair (Host A / Host B) |
+| --- | --- | --- | --- | --- |
+| English | English | `en-IN` | `shubh_en_audiobook` | Shubh / Aditi (`aditi_en_stories`) |
+| Hindi | हिन्दी | `hi-IN` | `kavya_hi_conversational` | Kavya / Manan (`manan_hi_conversational`) |
+| Bengali | বাংলা | `bn-IN` | `roopa_bn_conversational` | Roopa / Arnab (`arnab_bn_conversation`) |
+| Gujarati | ગુજરાતી | `gu-IN` | `pooja_gu_conversational` | Pooja / Bhavik (`bhavik_gu_conversation`) |
+| Kannada | ಕನ್ನಡ | `kn-IN` | `chaitra_kn_narration` | Chaitra / Prajwal (`prajwal_kn_narration`) |
+| Malayalam | മലയാളം | `ml-IN` | `anagha_ml_companion` | Anagha / Midhun (`midhun_ml_companion`) |
+| Marathi | मराठी | `mr-IN` | `mrunal_mr_narration` | Mrunal / Soham (`soham_mr_narration`) |
+| Odia | ଓଡ଼ିଆ | `od-IN` | `debasish_or_narration` | Debasish / Barsha (`barsha_or_stories`) |
+| Punjabi | ਪੰਜਾਬੀ | `pa-IN` | `harpreet_pa_narration` | Harpreet / Anand (`anand_pa_conversation`) |
+| Tamil | தமிழ் | `ta-IN` | `meenakshi_ta_narration` | Meenakshi / Gokul (`gokul_ta_narration`) |
+| Telugu | తెలుగు | `te-IN` | `lavanya_te_narration` | Lavanya / Raviteja (`raviteja_te_narration`) |
+
+> [!WARNING]
+> \*In `livekit-plugins-sarvam==1.9.7` (used by Live Voice Mode), `ta-IN` and `te-IN` automatically use plugin-allowlisted speakers (`gokul_ta_narration`, `kavitha_te_narration`), while `ml-IN` and `od-IN` have no entries in that plugin version's static allowlist and currently fail with an explicit error. All 11 languages work in Book Companion chat, recaps, and Podcast Studio REST synthesis.
 
 ## Technology Stack
 
-| Layer | Technologies |
+| Layer | Stack |
 | --- | --- |
-| **Frontend** | React 19, TypeScript 6, Vite 8, React Router 7, EPUB.js, `@supabase/supabase-js` |
-| **Backend** | Python 3.12+, FastAPI, Uvicorn, Pydantic v2, `pydantic-settings`, HTTPX, PyJWT, `cryptography` |
-| **Database & ORM** | PostgreSQL, SQLAlchemy 2.1 (sync), Psycopg 3, Alembic |
-| **Auth & Storage** | Supabase Auth (JWT HS256 / RS256 / ES256 via JWKS), Supabase Private Storage (with local disk fallback for development/tests) |
-| **AI & Speech** | Sarvam AI V2 Chat Completions (`sarvam-105b`), Sarvam Bulbul TTS (`bulbul:v4-flash`, WAV recaps & native MP3 podcasts) |
-| **Deployment & Tooling** | Vercel (multi-service monorepo config in `vercel.json`), pytest, ESLint, `tsc -b` |
+| **Frontend** | React 19, TypeScript 6, Vite 8, React Router 7, `epubjs`, `pdfjs-dist` v6, `livekit-client` v2.26+, `@supabase/supabase-js` |
+| **Backend API** | Python 3.12, FastAPI 0.168, Uvicorn, Pydantic v2, `pydantic-settings`, HTTPX, `pypdf` 7, PyJWT, `cryptography`, `livekit-api` 2.1 |
+| **Database** | PostgreSQL, SQLAlchemy 2.1 (sync), Psycopg 3, Alembic (revisions `0001`–`0009`) |
+| **Voice Worker** | Python 3.12, `livekit-agents[sarvam]==1.9.7`, `livekit==1.3.0`, HTTPX (async) |
+| **Auth & Storage** | Supabase Auth (JWT RS256/ES256 via JWKS or legacy HS256), Supabase Private Storage (with local disk fallback) |
+| **AI & Speech** | Sarvam LLM (`sarvam-105b`), Sarvam Bulbul TTS (`bulbul:v4-flash`), Sarvam Saaras STT (`saaras:v4`) |
+| **Hosting** | Vercel (`vercel.json` multi-service frontend + FastAPI), LiveKit Cloud (`voice_agent/Dockerfile` + `livekit.toml`), Supabase |
 
-## Architecture
+## How InkWhisper Works
 
 ```mermaid
 flowchart LR
-    User["Reader Browser\nReact + Vite + EPUB.js"] -->|JWT Bearer Token\nREST / JSON| API["FastAPI Backend\n/api/v1"]
-    User -->|Email / Google Sign-In| Auth["Supabase Auth"]
-    Auth -.->|JWKS / JWT Verification| API
+    Browser["Browser (React + Vite)\nEPUB.js · PDF.js · LiveKit Client"] -->|Supabase JWT\nREST /api/v1| API["FastAPI Backend\nVercel Serverless"]
+    Browser -->|Email / Google Auth| SupaAuth["Supabase Auth"]
+    SupaAuth -.->|JWKS / JWT Verify| API
 
-    API --> DB[("PostgreSQL\nbooks, reading_progress,\nchat, podcast_episodes,\npodcast_segments")]
-    API --> Store[("Private Storage\nSupabase Storage or\nlocal backend/storage/")]
-    API -->|POST /v2/chat/completions| LLM["Sarvam AI LLM\n(sarvam-105b)"]
-    API -->|POST /text-to-speech| TTS["Sarvam Bulbul TTS\n(bulbul:v4-flash)"]
+    Browser <-->|WebRTC Audio\n& Transcripts| LK["LiveKit Cloud Room\n& Agent Dispatch"]
+    LK <--> Worker["voice_agent Worker\nLiveKit Agents 1.9.7"]
+    Worker <-->|WebSocket Audio| STT["Sarvam Saaras v4\nRealtime STT"]
+    Worker <-->|Streaming Audio| TTS_RT["Sarvam Bulbul v4 Flash\nRealtime TTS"]
+    Worker -->|HS256 Voice Token\nPOST /voice/turn| API
 
-    Store -.->|Short-lived Signed URLs\nor Auth Stream| User
+    API --> DB[("PostgreSQL\nbooks, progress, chunks,\nchat, podcast tables")]
+    API --> Store[("Private Storage\nSupabase / Local Disk")]
+    API -->|V2 Chat Completions| LLM["Sarvam sarvam-105b"]
+    API -->|REST TTS| TTS["Sarvam Bulbul v4 Flash\n(WAV recaps / MP3 podcasts)"]
 ```
 
-### Core Pipeline Flows
+- **Shared document layer**: [document_text.py](backend/app/services/document_text.py) routes EPUB and PDF extraction behind a common interface so indexing, spoiler-safe chat, recaps, Live Voice Mode, and Podcast Studio work identically across both formats.
+- **Spoiler boundary first**: Reading progress is flushed before every chat, recap, or voice session; the backend enforces exact EPUB CFI or PDF page boundaries *before* passage ranking.
+- **Zero-duplication voice brain**: The LiveKit worker holds no database or Supabase secrets — it delegates every finalized spoken utterance to `POST /api/v1/books/{book_id}/voice/turn`, which reuses `execute_book_chat_turn()`.
 
-- **Spoiler-aware reading & chat**: On recap/chat requests, the reader flushes its current EPUB CFI via `PUT /api/v1/books/{book_id}/progress`. The backend resolves the CFI directly against the OPF spine and XHTML DOM tree, emitting only content strictly before that position. Invalid CFIs return HTTP `422` rather than falling back to later chapters.
-- **Book language vs. response language**: Upload detects primary language from EPUB metadata and extracted text (`detected_language` / editable `language`). Each book's `ChatConversation` stores its own `response_language`, passed explicitly to Sarvam LLM and Bulbul TTS.
-- **Podcast generation pipeline**:
-  1. `POST /api/v1/books/{book_id}/podcasts` verifies 100% completion and creates or reuses a unique episode (`queued`).
-  2. Repeated bounded `POST .../advance` calls step through: `scripting` (book brief → outline → per-act dialogue → length correction & validation → atomic segment upsert) → `synthesizing` (bounded batches of private MP3 segments/subchunks with deterministic caching and read-back verification) → `finalizing` (verifies every MP3 frame and writes `podcast-episode-manifest-v1`) → `ready`.
-  3. All stages use atomic DB conditional lease updates on `PodcastEpisode.locked_until` so concurrent requests receive HTTP `409` and expired leases are reclaimed cleanly.
-- **Playback**: `GET .../playback` returns ordered acts, segments, actual frame-measured durations, and short-lived signed URLs (Supabase mode) or authenticated streaming URLs (local mode).
+For deeper architecture, flow, and lifecycle diagrams, see [docs/architecture.md](docs/architecture.md), [docs/voice-agent.md](docs/voice-agent.md), and [docs/ai-and-sarvam-integration.md](docs/ai-and-sarvam-integration.md).
 
 ## Project Structure
 
 ```text
 InkWhisper/
 ├── backend/
-│   ├── alembic/
-│   │   └── versions/                 # Migrations 0001_enable_pgvector through 0008_podcast_draft_generation
+│   ├── alembic/versions/         # Migrations 0001_enable_pgvector through 0009_pdf_support
 │   ├── app/
-│   │   ├── api/v1/
-│   │   │   ├── endpoints/            # health.py, books.py, chat.py, podcasts.py
-│   │   │   └── router.py             # API v1 router registration
-│   │   ├── core/                     # auth.py, config.py, languages.py
-│   │   ├── db/                       # base.py, session.py
-│   │   ├── models/                   # book.py, reading_progress.py, chat.py, podcast.py
-│   │   ├── schemas/                  # book.py, reading_progress.py, recap.py, chat.py, health.py, podcast.py
-│   │   ├── services/
-│   │   │   ├── epub.py               # EPUB upload validation, metadata & cover extraction
-│   │   │   ├── epub_text.py          # CFI resolution & spoiler-safe / full-book extraction
-│   │   │   ├── retrieval.py          # Book chunk indexing & spoiler-safe passage retrieval
-│   │   │   ├── sarvam.py             # Sarvam V2 chat completions client
-│   │   │   ├── sarvam_tts.py         # Sarvam Bulbul TTS client (WAV recaps + MP3 chunks)
-│   │   │   ├── podcast_script.py     # Multi-act script engine, budgets, correction & validation
-│   │   │   ├── podcast_audio.py      # MP3 synthesis engine, splitter, frame parser & caching
-│   │   │   ├── podcast_assembly.py   # Playlist manifest assembly, leases & scoped cleanup
-│   │   │   └── storage.py            # LocalStorageBackend & SupabaseStorageBackend
-│   │   └── main.py                   # FastAPI app & CORS setup
-│   ├── tests/                        # pytest suite (mocked Sarvam, in-memory SQLite, local temp storage)
+│   │   ├── api/v1/endpoints/     # health.py, books.py, chat.py, podcasts.py, voice.py
+│   │   ├── core/                 # auth.py, voice_auth.py, config.py, languages.py
+│   │   ├── db/                   # base.py, session.py
+│   │   ├── models/               # book.py, reading_progress.py, chat.py, podcast.py
+│   │   ├── schemas/              # Pydantic request/response schemas
+│   │   └── services/             # document_text.py, epub.py, epub_text.py, pdf.py, retrieval.py,
+│   │                             # sarvam.py, sarvam_tts.py, podcast_script.py, podcast_audio.py,
+│   │                             # podcast_assembly.py, storage.py
+│   ├── tests/                    # 19 pytest modules (mocked Sarvam, in-memory SQLite)
 │   ├── .env.example
 │   └── requirements.txt
 ├── docs/
-│   └── database.md                   # Detailed PostgreSQL, pgvector, and Alembic guide
+│   ├── architecture.md           # Full system, auth, data flow & deployment architecture
+│   ├── database.md               # PostgreSQL, schema, pgvector & Alembic guide
+│   ├── ai-and-sarvam-integration.md  # Sarvam models, prompts, budgets, TTS/STT & caching
+│   ├── voice-agent.md            # LiveKit Cloud worker, auth tokens & lifecycle
+│   └── deployment.md             # Vercel, Supabase & LiveKit Cloud deployment guide
 ├── frontend/
-│   ├── public/
-│   │   ├── favicon.svg               # InkWhisper geometric mark
-│   │   └── icons.svg
+│   ├── public/favicon.svg        # InkWhisper logo mark
 │   ├── src/
-│   │   ├── components/               # LandingPage, BookChatDrawer, PodcastPlayer, RecapAudioPlayer,
-│   │   │                             # BookCover, BrandMark, LanguageSelector, GoogleIcon, Icons
-│   │   ├── hooks/useAuth.ts          # Supabase auth session hook
-│   │   ├── lib/                      # supabase.ts, languages.ts
-│   │   ├── pages/                    # LibraryPage, ReaderPage, PodcastStudioPage, LoginPage, SignupPage
-│   │   ├── services/                 # books.ts, podcasts.ts, health.ts
-│   │   └── App.tsx                   # Client-side routes (/, /login, /signup, /reader/:bookId, /podcast/:bookId)
+│   │   ├── components/           # LandingPage, BookChatDrawer, VoiceModePanel, PodcastPlayer,
+│   │   │                         # RecapAudioPlayer, BookCover, BrandMark, LanguageSelector, Icons
+│   │   ├── pages/                # LibraryPage, ReaderPage, PdfReaderPage, PodcastStudioPage,
+│   │   │                         # LoginPage, SignupPage
+│   │   ├── services/             # books.ts, podcasts.ts, voice.ts, health.ts
+│   │   └── App.tsx               # Client-side routes (/, /login, /signup, /reader/:id, /pdf/:id, /podcast/:id)
 │   ├── .env.example
 │   └── package.json
-└── vercel.json                       # Vercel multi-service frontend + FastAPI backend config
+├── voice_agent/
+│   ├── agent.py                  # LiveKit Agents worker (Saaras v4 + Companion LLM + Bulbul v4 Flash)
+│   ├── Dockerfile                # Hardened python:3.12-slim non-root container
+│   ├── .dockerignore             # Excludes .env, .venv, caches from remote build context
+│   ├── .env.example
+│   ├── livekit.toml              # LiveKit Cloud agent binding (project-specific)
+│   └── requirements.txt
+└── vercel.json                   # Vercel multi-service frontend + FastAPI backend config
 ```
 
 ## Local Development Setup
@@ -172,10 +186,11 @@ InkWhisper/
 ### Prerequisites
 
 - **Python 3.12+**
-- **Node.js 20+** and **npm**
-- **PostgreSQL** (or a Supabase Postgres database)
-- **Sarvam AI API key** (needed for live chat, recaps, TTS, and podcasts)
-- **Supabase project** (optional for local development when `AUTH_REQUIRED=false` and `STORAGE_BACKEND=local`; required for authentication and private cloud storage)
+- **Node.js 20+** and **npm** (tested on Node `v24.14.1`)
+- **PostgreSQL** (local or Supabase Postgres)
+- **Sarvam AI API key** (`SARVAM_API_KEY`)
+- **Supabase project** (required for auth and cloud storage; optional locally with `AUTH_REQUIRED=false` and `STORAGE_BACKEND=local`)
+- **LiveKit Cloud project** (required only for Live Voice Mode)
 
 ### 1. Clone the repository
 
@@ -184,198 +199,132 @@ git clone <your-repo-url>
 cd InkWhisper
 ```
 
-### 2. Backend setup
+### 2. Backend (`http://localhost:8000`)
 
 ```bash
 cd backend
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env
-```
-
-Edit `backend/.env` with your local `DATABASE_URL` and `SARVAM_API_KEY` (plus Supabase values if testing auth/cloud storage).
-
-Apply database migrations:
-
-```bash
+# Edit backend/.env with DATABASE_URL and SARVAM_API_KEY (plus Supabase/LiveKit vars as needed)
 .venv/bin/alembic upgrade head
-```
-
-Start the FastAPI server:
-
-```bash
 .venv/bin/uvicorn app.main:app --reload
 ```
 
-Backend URL: `http://localhost:8000` (interactive OpenAPI docs at `http://localhost:8000/docs`).
+Interactive OpenAPI docs are available at `http://localhost:8000/docs`.
 
-> [!TIP]
-> Restart Uvicorn after editing `backend/.env` — settings are cached via `lru_cache`, and `--reload` only watches Python files.
+### 3. Frontend (`http://localhost:5173`)
 
-### 3. Frontend setup
-
-In a separate terminal:
+In a second terminal:
 
 ```bash
 cd frontend
 npm install
 cp .env.example .env
-```
-
-For separate local servers, set `VITE_API_BASE_URL=http://localhost:8000` in `frontend/.env` (leave empty on Vercel for same-origin `/api/v1` routing).
-
-```bash
+# For separate local servers, set VITE_API_BASE_URL=http://localhost:8000
 npm run dev
 ```
 
-Open `http://localhost:5173`.
+### 4. Voice agent worker (optional, for Live Voice Mode)
 
-### 4. Verification commands
+In a third terminal:
 
 ```bash
-# Backend test suite (uses mocked Sarvam responses and in-memory SQLite)
-backend/.venv/bin/pytest backend/tests -q
-
-# Frontend lint & production build
-cd frontend && npm run lint && npm run build
+cd voice_agent
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env
+# Edit voice_agent/.env with LIVEKIT_*, SARVAM_API_KEY, and INKWHISPER_API_URL=http://localhost:8000
+.venv/bin/python agent.py dev
 ```
+
+> [!TIP]
+> Restart Uvicorn after editing `backend/.env` — settings are cached via `lru_cache`, and `--reload` watches Python source files only.
 
 ## Environment Variables
 
-### Backend (`backend/.env`)
+Each service has its own `.env.example` with placeholders only. Never commit `.env` files or expose server secrets to `frontend/`.
 
-Loaded via [backend/app/core/config.py](backend/app/core/config.py). Shell environment variables override `.env`.
+- **Backend ([backend/.env.example](backend/.env.example))**: Database (`DATABASE_URL`), storage (`STORAGE_BACKEND`, `STORAGE_DIR`, `SUPABASE_*`), auth (`AUTH_REQUIRED`, `SUPABASE_JWT_SECRET`, `SUPABASE_JWT_AUDIENCE`), upload limits (`MAX_EPUB_SIZE_BYTES`, `MAX_PDF_SIZE_BYTES`, `MAX_PDF_PAGES`), Sarvam LLM & TTS (`SARVAM_*`, `RECAP_*`, `FULL_BOOK_*`, `CHAT_*`), completion gates (`BOOK_COMPLETION_THRESHOLD_PERCENT=98.0`, `PODCAST_COMPLETION_THRESHOLD_PERCENT=100.0`), and LiveKit voice token signing (`LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `LIVEKIT_AGENT_NAME`, `VOICE_SESSION_SIGNING_SECRET`, `VOICE_*`).
+- **Frontend ([frontend/.env.example](frontend/.env.example))**: `VITE_API_BASE_URL` (empty on Vercel for same-origin `/api/v1`), `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`.
+- **Voice Agent ([voice_agent/.env.example](voice_agent/.env.example))**: `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `LIVEKIT_AGENT_NAME`, `SARVAM_API_KEY`, `SARVAM_STT_AUTO_DETECT`, `SARVAM_STT_MODE`, `INKWHISPER_API_URL`, `VOICE_TURN_TIMEOUT_SECONDS`, `LOG_LEVEL`. The worker requires **no** database URL, Supabase keys, or `VOICE_SESSION_SIGNING_SECRET`.
 
-| Variable | Required | Default | Purpose / Source |
-| --- | --- | --- | --- |
-| `DATABASE_URL` | Yes | — | PostgreSQL SQLAlchemy URL (`postgresql+psycopg://...`) from local Postgres or Supabase |
-| `APP_NAME` | No | `InkWhisper API` | Service display name for health endpoints |
-| `API_V1_PREFIX` | No | `/api/v1` | Base prefix for all API routes |
-| `CORS_ORIGINS` | No | `["http://localhost:5173","http://127.0.0.1:5173"]` | Allowed frontend origins (JSON list or comma-separated) |
-| `STORAGE_BACKEND` | No | `local` | `local` for disk storage or `supabase` for private Supabase Storage |
-| `STORAGE_DIR` | No | `storage` | Local directory (relative to `backend/` unless absolute) when `STORAGE_BACKEND=local` |
-| `SUPABASE_URL` | If using Supabase | `""` | Supabase project URL (`https://<project-ref>.supabase.co`) |
-| `SUPABASE_SECRET_KEY` | If `STORAGE_BACKEND=supabase` | `""` | Server-side Supabase secret key (`sb_secret_...` or legacy `service_role` JWT) — **never expose to frontend** |
-| `SUPABASE_STORAGE_BUCKET` | If `STORAGE_BACKEND=supabase` | `inkwhisper-books` | Private Supabase Storage bucket name |
-| `SUPABASE_STORAGE_TIMEOUT_SECONDS` | No | `30` | HTTP timeout for Supabase Storage requests |
-| `SUPABASE_SIGNED_URL_EXPIRES_SECONDS` | No | `900` | TTL (seconds) for short-lived signed cover and audio URLs |
-| `AUTH_REQUIRED` | Prod: Yes | `false` | Enforce verified Bearer JWT on all protected endpoints |
-| `SUPABASE_JWT_SECRET` | Legacy HS256 only | `""` | Optional JWT secret for legacy HS256 Supabase tokens (RS256/ES256 use JWKS automatically via `SUPABASE_URL`) |
-| `SUPABASE_JWT_AUDIENCE` | No | `authenticated` | Expected JWT `aud` claim |
-| `MAX_EPUB_SIZE_BYTES` | No | `52428800` | Max EPUB upload size (50 MiB) |
-| `SARVAM_API_KEY` | For AI/TTS | — | Sarvam AI subscription key (sent as `api-subscription-key`) |
-| `SARVAM_MODEL` | No | `sarvam-105b` | Sarvam chat completions model ID |
-| `SARVAM_API_URL` | No | `https://api.sarvam.ai/v2/chat/completions` | Sarvam V2 chat completions endpoint |
-| `SARVAM_TIMEOUT_SECONDS` | No | `30` | Timeout per Sarvam LLM request |
-| `SARVAM_MAX_TOKENS` | No | `4096` | Output token budget for recaps and podcast dialogue |
-| `SARVAM_CHUNK_MAX_TOKENS` | No | `4096` | Output token budget for chunk summarization |
-| `SARVAM_MAX_RETRIES` | No | `2` | Retries on transient Sarvam HTTP/timeout errors |
-| `SARVAM_RETRY_BACKOFF_SECONDS` | No | `0.75` | Base exponential backoff between retries |
-| `RECAP_CHUNK_CHAR_LIMIT` | No | `12000` | Max characters per ordered summarization chunk |
-| `RECAP_MAX_CHUNKS` | No | `20` | Hard chunk limit for partial recaps |
-| `RECAP_LLM_MAX_CONCURRENCY` | No | `3` | Bounded parallelism for chunk summarization |
-| `FULL_BOOK_MAX_CHUNKS` | No | `80` | Hard chunk limit for full-book recaps and podcast briefs |
-| `FULL_BOOK_RECAP_PROMPT_VERSION` | No | `full-book-v1` | Cache-key prompt version for full-book recaps |
-| `BOOK_COMPLETION_THRESHOLD_PERCENT` | No | `98.0` | Minimum progress to unlock full-book recap & chat |
-| `PODCAST_COMPLETION_THRESHOLD_PERCENT` | No | `100.0` | Minimum progress to unlock Podcast Studio (defined in `config.py`) |
-| `SARVAM_TTS_API_URL` | No | `https://api.sarvam.ai/text-to-speech` | Sarvam Bulbul REST endpoint |
-| `SARVAM_TTS_MODEL` | No | `bulbul:v4-flash` | TTS model ID |
-| `SARVAM_TTS_SPEAKER` | No | `shubh_en_audiobook` | Default English (`en-IN`) TTS speaker |
-| `SARVAM_TTS_SPEAKER_OVERRIDES` | No | `{}` | Optional JSON map of per-language speaker overrides (validated per language tag) |
-| `SARVAM_TTS_LANGUAGE_CODE` | No | `en-IN` | Fallback TTS language code |
-| `SARVAM_TTS_OUTPUT_FORMAT` | No | `wav` | Default format for recap TTS (Podcast Studio explicitly requests native `mp3`) |
-| `SARVAM_TTS_TIMEOUT_SECONDS` | No | `45` | Timeout per TTS request |
-| `SARVAM_TTS_MAX_CHARS_PER_CHUNK` | No | `2400` | Max characters per TTS call (capped at Sarvam's `2500` limit) |
-| `SARVAM_TTS_MAX_CHUNKS` | No | `8` | Max chunks per recap voice generation |
-| `SARVAM_TTS_MAX_CONCURRENCY` | No | `3` | Parallel TTS workers for WAV recap audio |
-| `CHAT_CHUNK_TARGET_CHARS` | No | `1000` | Target chunk size for book chat indexing |
-| `CHAT_CHUNK_MAX_CHARS` | No | `1400` | Hard chunk size for book chat indexing |
-| `CHAT_MAX_PASSAGES` | No | `6` | Max retrieved passages per chat answer |
-| `CHAT_MAX_CONTEXT_CHARS` | No | `14000` | Max total excerpt characters passed to chat prompt |
-| `CHAT_MAX_HISTORY_MESSAGES` | No | `8` | Prior conversation turns included in chat context |
-| `CHAT_MAX_QUESTION_CHARS` | No | `2000` | Max question length per chat turn |
-| `CHAT_MAX_TOKENS` | No | `2048` | Max output tokens per chat answer |
-
-### Frontend (`frontend/.env`)
-
-| Variable | Required | Default | Purpose |
-| --- | --- | --- | --- |
-| `VITE_API_BASE_URL` | Local separate-origin only | `""` | FastAPI base URL (leave empty on Vercel for same-origin `/api/v1`) |
-| `VITE_SUPABASE_URL` | For Auth | `""` | Supabase project URL |
-| `VITE_SUPABASE_PUBLISHABLE_KEY` | For Auth | `""` | Frontend-safe Supabase publishable/anon key (never put secret keys here) |
+Full variable tables live in [docs/deployment.md](docs/deployment.md#environment-variables).
 
 ## Database Migrations
-
-InkWhisper uses Alembic with synchronous SQLAlchemy and PostgreSQL. See [docs/database.md](docs/database.md) for local Postgres installation notes.
 
 ```bash
 cd backend
 .venv/bin/alembic current            # Check active revision
-.venv/bin/alembic heads              # Check latest migration head
+.venv/bin/alembic heads              # Latest revision: 0009_pdf_support
 .venv/bin/alembic upgrade head       # Apply pending migrations
-.venv/bin/alembic upgrade head --sql # Preview SQL offline without touching a DB
+.venv/bin/alembic upgrade head --sql # Preview SQL offline
 ```
 
-Verified migration history:
+Revision chain: `0001_enable_pgvector` → `0002_create_books_table` → `0003_create_reading_progress_table` → `0004_create_chat_and_index_tables` → `0005_add_books_owner_id` → `0006_multilingual_companion` → `0007_podcast_studio` → `0008_podcast_draft_generation` → `0009_pdf_support`. See [docs/database.md](docs/database.md) for table schemas and constraints.
 
-| Revision | Description |
-| --- | --- |
-| `0001_enable_pgvector` | Enables `pgvector` extension if available on the Postgres server |
-| `0002_create_books_table` | Creates `books` table |
-| `0003_create_reading_progress_table` | Creates `reading_progress` table (unique CFI per book) |
-| `0004_create_chat_and_index_tables` | Creates book indexing & chat conversation/message tables |
-| `0005_add_books_owner_id` | Adds non-nullable `owner_id` column for per-user ownership |
-| `0006_multilingual_companion` | Adds detected/editable book language, response language, and unified companion message types |
-| `0007_podcast_studio` | Creates `podcast_episodes` and `podcast_segments` tables with unique/check constraints |
-| `0008_podcast_draft_generation` | Adds `draft_generation_json` column to `podcast_episodes` for resumable scripting drafts |
+## Running Tests & Builds
 
-## API Overview
+```bash
+# Backend pytest suite (19 test modules; mocked Sarvam, in-memory SQLite)
+backend/.venv/bin/pytest backend/tests -q
 
-All endpoints are prefixed with `/api/v1`:
+# Frontend lint & production build
+cd frontend && npm run lint && npm run build
 
-- **Health & Languages**: `GET /health`, `GET /health/db`, `GET /languages`
-- **Library & Books**: `POST /books`, `GET /books`, `GET /books/{book_id}`, `PATCH /books/{book_id}/language`, `GET /books/{book_id}/cover`, `GET /books/{book_id}/file`
-- **Reading Progress**: `GET /books/{book_id}/progress`, `PUT /books/{book_id}/progress`
-- **Recaps & Voice Recaps**: `POST /books/{book_id}/recap`, `POST /books/{book_id}/recap/audio`, `GET /books/{book_id}/recap/full`, `POST /books/{book_id}/recap/full`, `POST /books/{book_id}/recap/full/audio`, `GET /books/{book_id}/recap/full/audio/{cache_hash}`
-- **Book Companion & Chat**: `POST /books/{book_id}/index`, `GET /books/{book_id}/chat/history`, `PATCH /books/{book_id}/chat/preferences`, `DELETE /books/{book_id}/chat/history`, `POST /books/{book_id}/chat`
-- **Podcast Studio**:
-  - `GET /books/{book_id}/podcasts/options` — eligibility, default language, and all 11 dual-host pairs
-  - `GET /books/{book_id}/podcasts` — owner-scoped episode history
-  - `POST /books/{book_id}/podcasts` — idempotent episode create/retrieve (`100%` completion required)
-  - `GET /books/{book_id}/podcasts/{episode_id}` — persisted status & progress
-  - `POST /books/{book_id}/podcasts/{episode_id}/advance` — bounded, lease-protected stage/batch step
-  - `GET /books/{book_id}/podcasts/{episode_id}/playback` — ordered playback manifest (short-lived signed URLs or local stream paths)
-  - `GET /books/{book_id}/podcasts/{episode_id}/segments/{segment_index}/parts/{part_index}/stream` — authenticated local MP3 part streaming
+# Voice agent syntax check
+voice_agent/.venv/bin/python -m py_compile voice_agent/agent.py
+```
 
-## Deployment
+## Deployment Overview
 
-[vercel.json](vercel.json) configures a multi-service Vercel monorepo deployment:
+InkWhisper splits across three managed services:
 
-- **`backend`**: `backend/` running FastAPI (`app.main:app`), serving `/api/*`.
-- **`frontend`**: `frontend/` built with Vite, with SPA fallback rewrites for client routes (`/reader/:bookId`, `/podcast/:bookId`, etc.).
+1. **Vercel** ([vercel.json](vercel.json)): Serves the Vite SPA (`frontend/`) and FastAPI API (`backend/`, `app.main:app` under `/api/*`).
+2. **Supabase**: Provides Auth, managed PostgreSQL, and private file Storage (`inkwhisper-books`).
+3. **LiveKit Cloud** ([voice_agent/Dockerfile](voice_agent/Dockerfile)): Runs the Python `voice_agent/` worker separately from Vercel serverless (with `.dockerignore` excluding local secrets and `.venv`).
 
-| Concern | Local Development | Production (Vercel + Supabase) |
-| --- | --- | --- |
-| **API Routing** | `VITE_API_BASE_URL=http://localhost:8000` | Empty `VITE_API_BASE_URL` (same-origin `/api/v1`) |
-| **Authentication** | `AUTH_REQUIRED=false` (optional) | `AUTH_REQUIRED=true` + `SUPABASE_URL` + frontend publishable key |
-| **File Storage** | `STORAGE_BACKEND=local` (`backend/storage/`) | `STORAGE_BACKEND=supabase` + private bucket + `SUPABASE_SECRET_KEY` |
-| **Database** | Local PostgreSQL or dev Supabase DB | Managed PostgreSQL (Supabase) with Alembic migrations applied |
-
-> [!IMPORTANT]
-> Run `alembic upgrade head` against your target database before deploying new releases that include migrations such as `0007_podcast_studio` and `0008_podcast_draft_generation`.
+See [docs/deployment.md](docs/deployment.md) for step-by-step deployment commands, secret placement, and troubleshooting.
 
 ## Security & Privacy
 
-- **Authentication**: Protected endpoints verify Supabase Auth Bearer JWTs (asymmetric RS256/ES256 via cached JWKS or legacy HS256 secret) when `AUTH_REQUIRED=true`.
-- **Ownership isolation**: Every book, progress, chat, recap, and podcast query checks `owner_id` against the authenticated user and returns HTTP `404` for unauthorized IDs.
-- **Private storage**: Covers, EPUBs, recap audio, podcast MP3 segments, and episode manifests are kept in private storage and accessed only through short-lived signed URLs or authenticated backend streaming — never permanent public URLs.
-- **Input & EPUB hardening**: Validates EPUB archive structure, XML entity guards, upload size caps, and strict POSIX key containment to prevent path traversal.
-- **Secret redaction**: Backend logs omit API keys, JWTs, signed URLs, prompts, and book content; persisted error messages redact key/token/JWT patterns before storage.
+- **Strict authentication**: Protected APIs verify Supabase JWTs (RS256/ES256 via JWKS or legacy HS256). `POST /api/v1/books/{book_id}/voice/token` always enforces strict JWT verification regardless of `AUTH_REQUIRED`.
+- **Scoped voice tokens**: Short-lived HS256 voice-session tokens (`>= 32`-char secret) are bound to `(user_id, book_id, session_id, language, speaker)` and sent *only* inside LiveKit's `RoomAgentDispatch.metadata` — never to browser participant metadata or HTTP responses.
+- **Per-user isolation**: Every book, progress, chat, recap, podcast, and voice-turn operation enforces `owner_id` ownership checks (HTTP `404` on mismatch).
+- **Private media storage**: Books, covers, recap audio, podcast MP3 segments, and manifests are served only through short-lived signed URLs or authenticated streaming endpoints.
+- **No raw mic recording**: Live Voice Mode streams audio in real time through LiveKit; raw audio recordings are not stored.
+- **Secret redaction**: Logs and persisted errors omit API keys, tokens, prompts, and book contents.
 
-## Current Limitations
+## Known Limitations
 
-- **No background job worker**: Podcast Studio persists full progress and drafts in PostgreSQL so state survives browser closure, but advancing a job requires the user's open Studio tab to call `POST .../advance` sequentially. Automatic server-side background execution is not configured.
-- **Playlist-based podcast playback**: Episodes play from ordered private MP3 segment manifests rather than a single concatenated `.mp3` download (avoiding FFmpeg and MP3 frame-boundary issues on serverless hosts).
-- **Provisional duration estimates**: Script character-per-minute estimates for all 11 languages are heuristic until calibrated against larger real-world synthesized MP3 samples. Actual duration shown in the player is always measured directly from validated MPEG frames.
-- **Frontend automated tests**: The frontend verifies TypeScript compilation and ESLint (`npm run lint && npm run build`), with no automated unit or E2E test runner currently configured.
-- **Single-language live smoke verification**: Podcast MP3 end-to-end streaming was smoke-tested live on `en-IN` and dual-host voices were live-verified across all 11 languages; automated tests mock external Sarvam API calls.
+- **Scanned / image-only PDFs**: No OCR is implemented; scanned PDFs open normally in the visual reader, while chat, recaps, Live Voice Mode, and Podcast Studio return a clear notice requiring extractable text.
+- **Live Voice language coverage**: `livekit-plugins-sarvam==1.9.7` currently lacks static `bulbul:v4-flash` allowlist entries for `ml-IN` and `od-IN` (`ta-IN` and `te-IN` use compatible plugin overrides). All 11 languages work in text chat, recaps, and Podcast Studio.
+- **No streaming LLM on voice turns yet**: Live Voice Mode currently calls the non-streaming internal `/voice/turn` endpoint and re-reads book bytes for unfinished boundary resolution (Phase 2 optimization targets).
+- **No automatic podcast background worker**: Podcast job state and drafts persist in PostgreSQL across browser closes, but advancing requires the open Podcast Studio tab to invoke `POST .../advance`.
+- **Playlist-based podcast playback**: Episodes play ordered private MP3 segments via a verified manifest rather than a single concatenated MP3 download (avoiding FFmpeg on serverless).
+- **No frontend unit/E2E test runner**: Frontend verification currently covers ESLint and `tsc -b && vite build`.
+
+## Future Improvements
+
+*(Planned — not yet implemented)*
+
+- SSE token streaming (`stream: true`) on `sarvam-105b` for lower time-to-first-audio in Live Voice Mode.
+- Reading-boundary prefix caching to eliminate full-book storage reads on unfinished voice/chat turns.
+- Vector embeddings / hybrid semantic retrieval using the `pgvector` extension enabled by migration `0001_enable_pgvector`.
+- Expanded Live Voice speaker compatibility for `ml-IN` and `od-IN` as `livekit-plugins-sarvam` updates its allowlist.
+- Optional background job runner for hands-off Podcast Studio generation.
+
+## Detailed Documentation
+
+- [docs/architecture.md](docs/architecture.md) — System architecture, data flows, auth, and deployment topology
+- [docs/database.md](docs/database.md) — PostgreSQL setup, full schema, constraints, `pgvector`, and Alembic migrations
+- [docs/ai-and-sarvam-integration.md](docs/ai-and-sarvam-integration.md) — Sarvam LLM, Bulbul TTS, Saaras STT, prompts, budgets, retries & caching
+- [docs/voice-agent.md](docs/voice-agent.md) — LiveKit Cloud voice agent architecture, auth tokens, lifecycle & local dev
+- [docs/deployment.md](docs/deployment.md) — Production deployment on Vercel, Supabase & LiveKit Cloud
+
+## Acknowledgements
+
+- [Sarvam AI](https://www.sarvam.ai/) for `sarvam-105b`, `bulbul:v4-flash`, and `saaras:v4`.
+- [LiveKit](https://livekit.io/) for WebRTC infrastructure and the LiveKit Agents SDK.
+- [Supabase](https://supabase.com/) for authentication, managed PostgreSQL, and private storage.
+- [EPUB.js](https://github.com/futurepress/epub.js) and [Mozilla PDF.js](https://mozilla.github.io/pdf.js/) for browser-native book rendering.
