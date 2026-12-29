@@ -9,13 +9,14 @@ import {
   IconHeadphones,
   IconList,
   IconMessage,
+  IconMic,
   IconMoon,
   IconPlay,
   IconSun,
 } from './Icons'
 import './LandingPage.css'
 
-type CompanionTab = 'chat' | 'recap' | 'audio' | 'full'
+type CompanionTab = 'chat' | 'voice' | 'recap' | 'audio' | 'full'
 type PodcastPreviewAct = 0 | 1
 
 const SAMPLE_WAVEFORM = [
@@ -137,9 +138,9 @@ export function LandingPage() {
                 Your books deserve more than just reading.
               </h1>
               <p className="hero-lead">
-                Read EPUB and PDF books in one place &mdash; understand,
-                revisit, and experience your books with an intelligent reading
-                companion.
+                Read EPUB and PDF books in one place &mdash; talk through
+                stories hands-free, revisit with recaps, and listen to your
+                books with an intelligent reading companion.
               </p>
               <div className="hero-actions">
                 <Link to="/signup" className="btn btn--primary btn--lg">
@@ -439,6 +440,16 @@ export function LandingPage() {
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={activeTab === 'voice'}
+                  className={`companion-tab ${activeTab === 'voice' ? 'is-active' : ''}`}
+                  onClick={() => setActiveTab('voice')}
+                >
+                  <IconMic size={17} />
+                  <span>Live voice conversation</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={activeTab === 'recap'}
                   className={`companion-tab ${activeTab === 'recap' ? 'is-active' : ''}`}
                   onClick={() => setActiveTab('recap')}
@@ -474,6 +485,7 @@ export function LandingPage() {
                 <div className="companion-panel-head">
                   <span className="companion-panel-title">
                     {activeTab === 'chat' && 'Book Companion'}
+                    {activeTab === 'voice' && 'Live voice conversation'}
                     {activeTab === 'recap' && 'Recap so far'}
                     {activeTab === 'audio' && 'Voice recap'}
                     {activeTab === 'full' && 'Full-book recap'}
@@ -481,9 +493,42 @@ export function LandingPage() {
                   <span className="companion-panel-meta">
                     {activeTab === 'full'
                       ? 'Sample preview · Completed'
-                      : 'Sample preview · 42%'}
+                      : activeTab === 'voice'
+                        ? 'Hands-free · Spoiler-safe'
+                        : 'Sample preview · 42%'}
                   </span>
                 </div>
+
+                {activeTab === 'voice' && (
+                  <div className="companion-panel-body companion-voice-body">
+                    <div className="sample-voice-status" aria-hidden="true">
+                      <span className="sample-voice-dot" />
+                      <span>Listening &mdash; speak naturally, interrupt anytime</span>
+                    </div>
+                    <div className="sample-voice-turns">
+                      <div className="sample-msg sample-msg--user">
+                        &ldquo;What do we actually know about the missing
+                        October page so far?&rdquo;
+                      </div>
+                      <div className="sample-msg sample-msg--assistant">
+                        <p>
+                          Only that the ledger ends abruptly just before winter,
+                          and Hannah keeps it under the brass lamp while sorting
+                          the harbor house papers. I won&rsquo;t look past
+                          Chapter 4.
+                        </p>
+                        <div className="sample-source">
+                          Spoken reply &middot; Real-time conversation via
+                          LiveKit &amp; Sarvam AI
+                        </div>
+                      </div>
+                    </div>
+                    <p className="companion-panel-foot">
+                      Not voice-note transcription &mdash; have a live, two-way
+                      spoken conversation saved right alongside your text chat.
+                    </p>
+                  </div>
+                )}
 
                 {activeTab === 'chat' && (
                   <div className="companion-panel-body companion-chat-body">
@@ -564,6 +609,33 @@ export function LandingPage() {
                   </div>
                 )}
               </div>
+            </div>
+          </div>
+
+          <div className="wrap">
+            <div className="voice-callout" aria-labelledby="live-voice-heading">
+              <div className="voice-callout-main">
+                <div className="voice-callout-icon" aria-hidden="true">
+                  <IconMic size={18} />
+                </div>
+                <div>
+                  <h3 id="live-voice-heading" className="voice-callout-title">
+                    Your Book. Your Voice. Your Conversation.
+                  </h3>
+                  <p className="voice-callout-copy">
+                    Step into hands-free conversations with your AI book
+                    companion. Ask questions, explore characters and discuss
+                    ideas naturally through real-time voice interaction &mdash;
+                    receiving spoken replies instead of typing or uploading
+                    voice notes.
+                  </p>
+                </div>
+              </div>
+              <ul className="voice-callout-points">
+                <li>Real-time two-way speech via LiveKit &amp; Sarvam AI</li>
+                <li>Uses your exact reading progress &amp; spoiler protection</li>
+                <li>Turns stay synced with your Book Companion history</li>
+              </ul>
             </div>
           </div>
         </section>
@@ -729,7 +801,8 @@ export function LandingPage() {
                 InkWhisper detects a book&rsquo;s language without ever altering
                 the original EPUB or PDF. Choose your preferred language
                 independently for chat, passage explanations and translations,
-                recaps, voice recaps, and two-host podcasts.
+                recaps, voice recaps, and two-host podcasts. Live voice
+                availability depends on supported realtime speech voices.
               </p>
             </div>
 
@@ -795,9 +868,9 @@ export function LandingPage() {
                   Discuss, recap, and listen
                 </h3>
                 <p className="how-step-copy">
-                  Chat about passages, play spoiler-safe text or voice recaps,
-                  and unlock full-book recaps and Podcast Studio when you
-                  finish.
+                  Chat or talk hands-free in Live Voice, play spoiler-safe text
+                  or voice recaps, and unlock full-book recaps and Podcast
+                  Studio when you finish.
                 </p>
               </li>
             </ol>
@@ -837,8 +910,9 @@ export function LandingPage() {
               <span>InkWhisper</span>
             </Link>
             <p className="landing-footer-note">
-              Personal EPUB and PDF reading companion with saved progress,
-              recaps, book chat, and two-host audio podcasts.
+              Personal EPUB and PDF reading companion with saved progress, live
+              voice conversations, recaps, book chat, and two-host audio
+              podcasts.
             </p>
           </div>
           <div className="landing-footer-links">
