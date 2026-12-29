@@ -35,6 +35,7 @@ interface RecapAudioPlayerProps {
   errorMessage: string | null
   disabled?: boolean
   preload?: 'none' | 'metadata' | 'auto'
+  autoPlayOnLoad?: boolean
   ariaLabel?: string
   staleNotice?: string | null
   onAudioElementChange?: (el: HTMLAudioElement | null) => void
@@ -57,6 +58,7 @@ export function RecapAudioPlayer({
   errorMessage,
   disabled = false,
   preload = 'metadata',
+  autoPlayOnLoad = false,
   ariaLabel = 'Voice recap player',
   staleNotice = null,
   onAudioElementChange,
@@ -95,13 +97,18 @@ export function RecapAudioPlayer({
   useEffect(() => {
     const audio = audioRef.current
     onAudioElementChange?.(audio)
+    if (audio && autoPlayOnLoad && audioUrl) {
+      audio.play().catch(() => {
+        // Browser blocked autoplay; user can press Play manually.
+      })
+    }
     return () => {
       if (audio) {
         audio.pause()
       }
       onAudioElementChange?.(null)
     }
-  }, [audioUrl, onAudioElementChange])
+  }, [audioUrl, autoPlayOnLoad, onAudioElementChange])
 
   const seekToSeconds = useCallback(
     (target: number) => {

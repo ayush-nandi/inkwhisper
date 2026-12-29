@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
+  authenticatedFetch,
   clearChatHistory,
   FALLBACK_SUPPORTED_LANGUAGES,
   fetchChatHistory,
@@ -9,7 +10,6 @@ import {
   generateFullBookRecapAudio,
   generateRecap,
   generateRecapAudio,
-  getCachedRecapAudioUrl,
   sendChatMessage,
   updateBookLanguage,
   updateChatPreferences,
@@ -17,7 +17,6 @@ import {
   type ChatSourceReference,
   type PassageAction,
   type PassageContext,
-  type RecapAudioMetadata,
   type SupportedLanguage,
 } from '../services/books'
 import { getLanguageBadge } from '../lib/languages'
@@ -48,6 +47,7 @@ interface CardAudioState {
   status: 'idle' | 'loading' | 'ready' | 'error'
   audioUrl: string | null
   isObjectUrl: boolean
+  autoPlay: boolean
   error: string | null
   elapsedSec: number
 }
@@ -115,17 +115,6 @@ function asStringArray(value: unknown): string[] {
     return []
   }
   return value.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
-}
-
-function asAudioMetadata(meta: Record<string, unknown> | null | undefined): RecapAudioMetadata | null {
-  if (!meta || typeof meta !== 'object') {
-    return null
-  }
-  const raw = meta.audio
-  if (!raw || typeof raw !== 'object') {
-    return null
-  }
-  return raw as RecapAudioMetadata
 }
 
 function asPassageMeta(meta: Record<string, unknown> | null | undefined): PassageContext | null {
@@ -200,9 +189,10 @@ export function BookChatDrawer({
   const [voiceOpen, setVoiceOpen] = useState(false)
 
   const sendingRef = useRef(false)
+  const audioInFlightRef = useRef<Set<string>>(new Set())
+  const audioObjectUrlsRef = useRef<Map<string, string>>(new Map())
   const sendAbortRef = useRef<AbortController | null>(null)
   const recapAbortRef = useRef<AbortController | null>(null)
-  const audioObjectUrlsRef = useRef<string[]>([])
   const scrollEndRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const mountedRef = useRef(true)
@@ -210,14 +200,24 @@ export function BookChatDrawer({
   useEffect(() => {
     mountedRef.current = true
     const urlsRef = audioObjectUrlsRef
+    const inFlightRef = audioInFlightRef
     return () => {
       mountedRef.current = false
       sendAbortRef.current?.abort()
       recapAbortRef.current?.abort()
-      for (const url of urlsRef.current) {
+      inFlightRef.current.clear()
+      for (const url of urlsRef.current.values()) {
         URL.revokeObjectURL(url)
       }
-      urlsRef.current = []
+      urlsRef.current.clear()
+    }
+  }, [])
+
+  const revokeCardObjectUrl = useCallback((messageId: string) => {
+    const existing = audioObjectUrlsRef.current.get(messageId)
+    if (existing) {
+      URL.revokeObjectURL(existing)
+      audioObjectUrlsRef.current.delete(messageId)
     }
   }, [])
 
@@ -548,10 +548,16 @@ export function BookChatDrawer({
   }
 
   const handleGenerateCardAudio = async (msg: ChatMessage) => {
+    if (audioInFlightRef.current.has(msg.id)) {
+      return
+    }
     const existingState = cardAudio[msg.id]
     if (existingState?.status === 'loading') {
       return
     }
+
+    audioInFlightRef.current.add(msg.id)
+    revokeCardObjectUrl(msg.id)
 
     const msgType = msg.message_type ?? 'chat'
     const meta = msg.metadata ?? {}
@@ -564,6 +570,7 @@ export function BookChatDrawer({
         status: 'loading',
         audioUrl: null,
         isObjectUrl: false,
+        autoPlay: false,
         error: null,
         elapsedSec: 0,
       },
@@ -584,12 +591,34 @@ export function BookChatDrawer({
         if (!mountedRef.current) {
           return
         }
+        // Backend-local stream paths need an Authorization header (<audio> cannot send Bearer tokens),
+        // so fetch them into a revocable Blob URL. External signed URLs (Supabase) play directly.
+        const isBackendStreamUrl = result.audio_url.includes('/recap/full/audio/')
+        let playableUrl = result.audio_url
+        let isObjectUrl = false
+        if (isBackendStreamUrl) {
+          const audioResp = await authenticatedFetch(result.audio_url)
+          if (!audioResp.ok) {
+            throw new Error(`Could not load cached voice recap audio (status ${audioResp.status}).`)
+          }
+          const blob = await audioResp.blob()
+          if (blob.size === 0) {
+            throw new Error('Received empty audio data for this recap.')
+          }
+          if (!mountedRef.current) {
+            return
+          }
+          playableUrl = URL.createObjectURL(blob)
+          audioObjectUrlsRef.current.set(msg.id, playableUrl)
+          isObjectUrl = true
+        }
         setCardAudio((prev) => ({
           ...prev,
           [msg.id]: {
             status: 'ready',
-            audioUrl: result.audio_url,
-            isObjectUrl: false,
+            audioUrl: playableUrl,
+            isObjectUrl,
+            autoPlay: true,
             error: null,
             elapsedSec: 0,
           },
@@ -607,13 +636,14 @@ export function BookChatDrawer({
           return
         }
         const objectUrl = URL.createObjectURL(blob)
-        audioObjectUrlsRef.current.push(objectUrl)
+        audioObjectUrlsRef.current.set(msg.id, objectUrl)
         setCardAudio((prev) => ({
           ...prev,
           [msg.id]: {
             status: 'ready',
             audioUrl: objectUrl,
             isObjectUrl: true,
+            autoPlay: true,
             error: null,
             elapsedSec: 0,
           },
@@ -629,6 +659,7 @@ export function BookChatDrawer({
           status: 'error',
           audioUrl: null,
           isObjectUrl: false,
+          autoPlay: false,
           error:
             error instanceof Error
               ? error.message
@@ -636,8 +667,31 @@ export function BookChatDrawer({
           elapsedSec: 0,
         },
       }))
+    } finally {
+      audioInFlightRef.current.delete(msg.id)
     }
   }
+
+  const handleCardAudioPlaybackError = useCallback(
+    (messageId: string) => {
+      revokeCardObjectUrl(messageId)
+      if (!mountedRef.current) {
+        return
+      }
+      setCardAudio((prev) => ({
+        ...prev,
+        [messageId]: {
+          status: 'error',
+          audioUrl: null,
+          isObjectUrl: false,
+          autoPlay: false,
+          error: 'Audio could not be played. Click Retry audio to load it again.',
+          elapsedSec: 0,
+        },
+      }))
+    },
+    [revokeCardObjectUrl],
+  )
 
   const handleClearConfirmed = async () => {
     if (clearing || sendingRef.current || generatingRecap) {
@@ -699,14 +753,13 @@ export function BookChatDrawer({
       const isFull = msgType === 'recap_full'
       const meta = msg.metadata ?? {}
       const localAudio = cardAudio[msg.id]
-      const persistedAudio = asAudioMetadata(meta)
-      const persistedAudioUrl = persistedAudio?.cache_hash
-        ? getCachedRecapAudioUrl(bookId, persistedAudio.cache_hash)
-        : null
+      // Always resolve audio on demand via authenticated POST endpoints rather than
+      // mounting unauthenticated cached stream URLs directly in <audio src>.
       const activeAudioUrl =
-        localAudio?.status === 'ready' ? localAudio.audioUrl : persistedAudioUrl
+        localAudio?.status === 'ready' ? localAudio.audioUrl : null
       const audioLoading = localAudio?.status === 'loading'
       const audioError = localAudio?.status === 'error' ? localAudio.error : null
+      const shouldAutoPlay = Boolean(localAudio?.autoPlay)
       const recapCfi = typeof meta.cfi === 'string' ? meta.cfi : null
       const positionChanged =
         !isFull && !activeAudioUrl && currentCfi !== null && recapCfi !== null && currentCfi !== recapCfi
@@ -796,6 +849,7 @@ export function BookChatDrawer({
           <RecapAudioPlayer
             label={langBadge ? `Voice recap · ${langBadge}` : 'Voice recap'}
             audioUrl={activeAudioUrl}
+            autoPlayOnLoad={shouldAutoPlay}
             isGenerating={audioLoading}
             generatingText="Preparing…"
             errorMessage={audioError}
@@ -806,6 +860,7 @@ export function BookChatDrawer({
             }
             ariaLabel={isFull ? 'Full-book voice recap player' : 'Voice recap player'}
             onRequestGenerate={() => void handleGenerateCardAudio(msg)}
+            onError={() => handleCardAudioPlaybackError(msg.id)}
           />
         </article>
       )

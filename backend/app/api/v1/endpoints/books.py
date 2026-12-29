@@ -932,60 +932,126 @@ def create_recap_audio(
             detail=str(exc),
         ) from exc
 
-    try:
-        result = tts_client.synthesize_text(
-            payload.text,
-            language_code=effective_language,
-            speaker=resolved_speaker,
-        )
-    except SarvamTtsError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-
     cache_hash = compute_recap_audio_cache_hash(
         text=payload.text,
         model=settings.sarvam_tts_model,
-        speaker=result.speaker,
-        language_code=result.language_code,
+        speaker=resolved_speaker,
+        language_code=effective_language,
         output_format=settings.sarvam_tts_output_format,
     )
-    if payload.message_id is not None:
-        # Best-effort persist WAV so partial recap cards retain playable audio metadata.
-        object_key = build_full_recap_audio_object_key(book_id, cache_hash)
+    object_key = build_full_recap_audio_object_key(book_id, cache_hash)
+
+    def _build_partial_audio_response(
+        audio_bytes: bytes,
+        content_type: str,
+        *,
+        cache_hit: bool,
+    ) -> Response:
+        headers = {
+            "Content-Disposition": 'inline; filename="recap.wav"',
+            "Cache-Control": "no-store",
+            "X-Audio-Language": effective_language,
+            "X-Audio-Cache-Hash": cache_hash,
+            "X-Audio-Cache-Hit": "true" if cache_hit else "false",
+        }
+        if resolved_speaker:
+            headers["X-Audio-Speaker"] = resolved_speaker
+        return Response(
+            content=audio_bytes,
+            media_type=content_type,
+            headers=headers,
+        )
+
+    def _try_read_cached_partial_audio() -> bytes | None:
         try:
-            storage.put_object(object_key, result.audio_bytes, result.content_type, upsert=True)
+            cached_bytes = storage.read_object(object_key)
+        except (StorageNotFoundError, StorageError):
+            return None
+        return cached_bytes if cached_bytes else None
+
+    # 1. For persisted recap cards (message_id provided), check cache first so
+    #    replay-on-demand skips Sarvam TTS when audio already exists.
+    use_cache = payload.message_id is not None
+    if use_cache:
+        cached_bytes = _try_read_cached_partial_audio()
+        if cached_bytes is not None:
             _attach_audio_to_recap_message(
                 db,
                 book_id=book_id,
                 message_id=payload.message_id,
                 audio_metadata={
-                    "language_code": result.language_code,
-                    "speaker": result.speaker,
+                    "language_code": effective_language,
+                    "speaker": resolved_speaker,
                     "cache_hash": cache_hash,
-                    "content_type": result.content_type,
-                    "size_bytes": len(result.audio_bytes),
+                    "content_type": "audio/wav",
+                    "size_bytes": len(cached_bytes),
                 },
             )
-        except StorageError:
-            logger.warning(
-                "Could not persist partial recap audio object (book_id=%s, message_id=%s)",
+            logger.info(
+                "Partial recap audio cache hit (book_id=%s, object_key=%s, size_bytes=%d)",
                 book_id,
-                payload.message_id,
+                object_key,
+                len(cached_bytes),
             )
+            return _build_partial_audio_response(cached_bytes, "audio/wav", cache_hit=True)
 
-    headers = {
-        "Content-Disposition": 'inline; filename="recap.wav"',
-        "Cache-Control": "no-store",
-        "X-Audio-Language": result.language_code,
-        "X-Audio-Cache-Hash": cache_hash,
-    }
-    if result.speaker:
-        headers["X-Audio-Speaker"] = result.speaker
+    # 2. Deduplicate concurrent synthesis for the same recap audio key in-process.
+    inflight_lock = _get_inflight_lock(f"recap-audio:{book_id}:{cache_hash}")
+    with inflight_lock:
+        if use_cache:
+            cached_bytes = _try_read_cached_partial_audio()
+            if cached_bytes is not None:
+                _attach_audio_to_recap_message(
+                    db,
+                    book_id=book_id,
+                    message_id=payload.message_id,
+                    audio_metadata={
+                        "language_code": effective_language,
+                        "speaker": resolved_speaker,
+                        "cache_hash": cache_hash,
+                        "content_type": "audio/wav",
+                        "size_bytes": len(cached_bytes),
+                    },
+                )
+                return _build_partial_audio_response(cached_bytes, "audio/wav", cache_hit=True)
 
-    return Response(
-        content=result.audio_bytes,
-        media_type=result.content_type,
-        headers=headers,
-    )
+        try:
+            result = tts_client.synthesize_text(
+                payload.text,
+                language_code=effective_language,
+                speaker=resolved_speaker,
+            )
+        except SarvamTtsError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        if use_cache:
+            # Best-effort persist WAV so future Listen clicks can reuse cached audio.
+            try:
+                storage.put_object(object_key, result.audio_bytes, result.content_type, upsert=True)
+                _attach_audio_to_recap_message(
+                    db,
+                    book_id=book_id,
+                    message_id=payload.message_id,
+                    audio_metadata={
+                        "language_code": result.language_code,
+                        "speaker": result.speaker,
+                        "cache_hash": cache_hash,
+                        "content_type": result.content_type,
+                        "size_bytes": len(result.audio_bytes),
+                    },
+                )
+            except StorageError:
+                logger.warning(
+                    "Could not persist partial recap audio object (book_id=%s, message_id=%s)",
+                    book_id,
+                    payload.message_id,
+                )
+
+        return _build_partial_audio_response(
+            result.audio_bytes,
+            result.content_type,
+            cache_hit=False,
+        )
 
 
 @router.get("/{book_id}/recap/full", response_model=FullBookRecapResponse)

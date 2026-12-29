@@ -479,3 +479,146 @@ def test_tts_default_settings_and_2500_limit_validation() -> None:
 
     with pytest.raises(ValueError, match="2500"):
         Settings(_env_file=None, sarvam_tts_max_chars_per_chunk=2501)
+
+
+def test_partial_recap_audio_replay_reuses_cache_regenerates_on_miss_and_handles_changes(
+    tmp_path: Path,
+) -> None:
+    """Partial recap Listen checks cache first, skips TTS on hit, regenerates if evicted
+    or text changes, and recovers cleanly after a TTS failure without touching text recaps."""
+    import concurrent.futures
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, class_=Session, autocommit=False, autoflush=False)
+
+    def override_get_db():
+        db = session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    test_settings = Settings(
+        _env_file=None,
+        storage_backend="local",
+        storage_dir=str(tmp_path),
+        auth_required=True,
+        supabase_url=TEST_SUPABASE_URL,
+        supabase_jwt_secret=TEST_HS_SECRET,
+        sarvam_api_key="dummy-key",
+    )
+
+    wav_a = make_wav_bytes(frame_count=120, sample_value=3)
+    wav_b = make_wav_bytes(frame_count=140, sample_value=7)
+    calls: list[str] = []
+    fail_next = {"flag": False}
+
+    class CountingTts:
+        def synthesize_text(self, text: str, *, language_code: str = "en-IN", speaker: str | None = None):
+            calls.append(text)
+            if fail_next["flag"]:
+                fail_next["flag"] = False
+                raise SarvamTtsError("Temporary TTS failure", status_code=502)
+            # Slow briefly so concurrent requests exercise the inflight lock.
+            time.sleep(0.05)
+            data = wav_a if "version one" in text else wav_b
+            return TtsSynthesisResult(
+                audio_bytes=data,
+                content_type="audio/wav",
+                chunk_count=1,
+                language_code=language_code,
+                speaker=speaker,
+            )
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_sarvam_tts_client] = lambda: CountingTts()
+
+    try:
+        client = TestClient(app)
+        headers = _make_auth_headers()
+        epub_bytes = build_multi_chapter_epub()
+        upload_resp = client.post(
+            "/api/v1/books",
+            headers=headers,
+            files={"file": ("story.epub", epub_bytes, "application/epub+zip")},
+        )
+        assert upload_resp.status_code == 201
+        book_id = upload_resp.json()["id"]
+        cfi = "epubcfi(/6/2!/4/2/1:0)"
+        prog_resp = client.put(
+            f"/api/v1/books/{book_id}/progress",
+            headers=headers,
+            json={"cfi": cfi, "chapter_href": "ch1.xhtml", "progress_percent": 25.0},
+        )
+        assert prog_resp.status_code == 200
+
+        msg_id = str(uuid.uuid4())
+
+        # 1. TTS failure returns 502 and leaves retry possible.
+        fail_next["flag"] = True
+        r_fail = client.post(
+            f"/api/v1/books/{book_id}/recap/audio",
+            headers=headers,
+            json={"text": "Recap version one.", "cfi": cfi, "message_id": msg_id},
+        )
+        assert r_fail.status_code == 502
+        assert len(calls) == 1
+
+        # 2. First successful Listen (including concurrent duplicate) calls TTS only once.
+        def call_audio():
+            return client.post(
+                f"/api/v1/books/{book_id}/recap/audio",
+                headers=headers,
+                json={"text": "Recap version one.", "cfi": cfi, "message_id": msg_id},
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1, f2 = pool.submit(call_audio), pool.submit(call_audio)
+            r1, r2 = f1.result(), f2.result()
+
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert r1.content == wav_a and r2.content == wav_a
+        assert len(calls) == 2  # 1 failed + 1 successful coalesced
+        assert {r1.headers.get("X-Audio-Cache-Hit"), r2.headers.get("X-Audio-Cache-Hit")} == {
+            "false",
+            "true",
+        }
+        hash_v1 = r1.headers["X-Audio-Cache-Hash"]
+
+        # 3. Returning user clicks Listen again -> pure cache hit, zero new TTS calls.
+        r_hit = call_audio()
+        assert r_hit.status_code == 200
+        assert r_hit.content == wav_a
+        assert r_hit.headers.get("X-Audio-Cache-Hit") == "true"
+        assert len(calls) == 2
+
+        # 4. Changed recap text does NOT reuse stale audio.
+        r_changed = client.post(
+            f"/api/v1/books/{book_id}/recap/audio",
+            headers=headers,
+            json={"text": "Recap version two with new details.", "cfi": cfi, "message_id": msg_id},
+        )
+        assert r_changed.status_code == 200
+        assert r_changed.content == wav_b
+        assert r_changed.headers.get("X-Audio-Cache-Hit") == "false"
+        assert r_changed.headers["X-Audio-Cache-Hash"] != hash_v1
+        assert len(calls) == 3
+
+        # 5. Cache eviction -> regenerates cleanly on demand without touching text recap.
+        cached_file = tmp_path / "books" / book_id / "recap-audio" / f"{hash_v1}.wav"
+        assert cached_file.exists()
+        cached_file.unlink()
+        r_regen = call_audio()
+        assert r_regen.status_code == 200
+        assert r_regen.content == wav_a
+        assert r_regen.headers.get("X-Audio-Cache-Hit") == "false"
+        assert len(calls) == 4
+    finally:
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(engine)
