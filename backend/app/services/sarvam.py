@@ -153,6 +153,17 @@ CHAT_FULL_BOOK_SYSTEM_PROMPT = (
 )
 
 
+CHAT_VOICE_SPOKEN_STYLE_APPENDIX = (
+    "\n\nVOICE OUTPUT STYLE:\n"
+    "- Your reply will be spoken aloud directly to the listener.\n"
+    "- Write in warm, natural, conversational spoken prose — 2 to 4 concise sentences "
+    "(unless the listener explicitly asks for more detail).\n"
+    "- Do NOT use Markdown headings, bullet lists, numbered lists, bold/italic asterisks, "
+    "backticks, URLs, or brackets.\n"
+    "- Never read raw formatting symbols aloud. Keep pacing smooth for speech synthesis."
+)
+
+
 class SarvamServiceError(Exception):
     """Raised when Sarvam AI cannot generate a recap."""
 
@@ -930,6 +941,8 @@ class SarvamClient:
         book_language: str | None = None,
         selected_passage: str | None = None,
         passage_action: str | None = None,
+        mode: str = "text",
+        max_tokens_override: int | None = None,
     ) -> str:
         """Generate a grounded, spoiler-aware chat answer using Sarvam AI.
 
@@ -1007,12 +1020,18 @@ class SarvamClient:
             if is_completed
             else CHAT_SPOILER_SAFE_SYSTEM_PROMPT
         )
+        if mode == "voice":
+            base_system_prompt = f"{base_system_prompt}{CHAT_VOICE_SPOKEN_STYLE_APPENDIX}"
         lang_instruction = build_response_language_instruction(response_language)
         system_prompt = f"{base_system_prompt}\n\n{lang_instruction}"
         return self._call_chat_completion(
             system_prompt=system_prompt,
             user_content=user_content,
-            max_tokens=self._chat_max_tokens,
+            max_tokens=(
+                max_tokens_override
+                if max_tokens_override is not None
+                else self._chat_max_tokens
+            ),
         )
 
 

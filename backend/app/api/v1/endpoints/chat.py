@@ -345,32 +345,112 @@ def clear_chat_history(
     return ChatClearResponse(book_id=book_id, deleted_messages=deleted_count)
 
 
-@router.post("/{book_id}/chat", response_model=ChatResponse)
-def chat_with_book(
+def _find_duplicate_voice_turn(
+    db: Session,
+    *,
     book_id: UUID,
-    payload: ChatRequest,
-    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
-    db: Session = Depends(get_db),
-    settings: Settings = Depends(get_settings),
-    storage: StorageBackend = Depends(get_storage_backend),
-    sarvam_client: SarvamClient = Depends(get_sarvam_client),
-) -> ChatResponse:
-    """Answer a reader's question strictly within their persisted reading position."""
-    started_at = time.perf_counter()
+    voice_session_id: str,
+    turn_id: str,
+) -> tuple[ChatConversation, ChatMessage, ChatMessage] | None:
+    """Look up an already-persisted `(voice_session_id, turn_id)` pair for idempotent retries."""
+    conversation = db.scalar(
+        select(ChatConversation).where(ChatConversation.book_id == book_id)
+    )
+    if conversation is None:
+        return None
+    recent = list(
+        db.scalars(
+            select(ChatMessage)
+            .where(
+                ChatMessage.conversation_id == conversation.id,
+                ChatMessage.book_id == book_id,
+            )
+            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+            .limit(80)
+        ).all()
+    )
+    matched_user: ChatMessage | None = None
+    matched_assistant: ChatMessage | None = None
+    for msg in recent:
+        meta = _deserialize_metadata(msg.metadata_json)
+        if not meta:
+            continue
+        if meta.get("voice_session_id") != voice_session_id or meta.get("turn_id") != turn_id:
+            continue
+        if msg.role == "user" and matched_user is None:
+            matched_user = msg
+        elif msg.role == "assistant" and matched_assistant is None:
+            matched_assistant = msg
+        if matched_user is not None and matched_assistant is not None:
+            return conversation, matched_user, matched_assistant
+    return None
 
-    if len(payload.question) > settings.chat_max_question_chars:
+
+def execute_book_chat_turn(
+    *,
+    db: Session,
+    book: Book,
+    question: str,
+    settings: Settings,
+    storage: StorageBackend,
+    sarvam_client: SarvamClient,
+    requested_language: str | None = None,
+    passage: object | None = None,
+    mode: str = "text",
+    voice_session_id: str | None = None,
+    turn_id: str | None = None,
+) -> tuple[ChatResponse, bool]:
+    """Execute one authoritative, spoiler-safe Book Companion turn.
+
+    Shared by both text chat (`POST /books/{id}/chat`) and Live Voice Mode
+    (`POST /books/{id}/voice/turn`) so ownership, reading-boundary resolution,
+    retrieval, safe history filtering, prompts, and persistence live in one place.
+
+    Returns `(ChatResponse, is_duplicate)`.
+    """
+    started_at = time.perf_counter()
+    book_id = book.id
+
+    max_q = settings.voice_turn_max_chars if mode == "voice" else settings.chat_max_question_chars
+    if len(question) > max_q:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"Question must be {settings.chat_max_question_chars} characters or fewer.",
+            detail=f"Question must be {max_q} characters or fewer.",
         )
 
-    # 1. Validate book ownership.
-    book = _get_book_or_404(db, book_id, current_user)
     if book.extraction_status == "no_text":
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=book.extraction_error or NO_TEXT_PDF_MESSAGE,
         )
+
+    # Idempotency check for voice retries: return persisted turn without double LLM calls.
+    if mode == "voice" and voice_session_id and turn_id:
+        existing = _find_duplicate_voice_turn(
+            db,
+            book_id=book_id,
+            voice_session_id=voice_session_id,
+            turn_id=turn_id,
+        )
+        if existing is not None:
+            conv, u_msg, a_msg = existing
+            return (
+                ChatResponse(
+                    book_id=book_id,
+                    conversation_id=conv.id,
+                    user_message=_to_message_response(u_msg),
+                    assistant_message=_to_message_response(a_msg),
+                    is_completed=bool(a_msg.boundary_is_completed),
+                    boundary_cfi=a_msg.boundary_cfi or "",
+                    boundary_chapter_href=None,
+                    boundary_progress_percent=float(a_msg.boundary_progress_percent or 0.0),
+                    response_language=a_msg.language_code or _effective_book_language(book),
+                    retrieval_mode=RETRIEVAL_MODE_LEXICAL,
+                    passages_used=len(_deserialize_sources(a_msg.sources_json)),
+                    history_messages_used=0,
+                ),
+                True,
+            )
 
     # 2. Retrieve persisted reading progress (never trust client completion/boundary).
     progress = db.scalar(
@@ -386,7 +466,7 @@ def chat_with_book(
         progress.progress_percent >= settings.book_completion_threshold_percent
     )
 
-    # 3. Check whether we need EPUB bytes (always for unfinished boundary resolution,
+    # 3. Check whether we need book bytes (always for unfinished boundary resolution,
     #    or when the book index isn't ready yet).
     index_row = db.get(BookIndexStatus, book_id)
     needs_indexing = (
@@ -435,9 +515,9 @@ def chat_with_book(
             ) from exc
 
     # 6. Retrieve strictly bounded passages (boundary applied BEFORE ranking).
-    retrieval_query = payload.question
-    if payload.passage is not None:
-        retrieval_query = f"{payload.question} {payload.passage.text[:500]}"
+    retrieval_query = question
+    if passage is not None:
+        retrieval_query = f"{question} {passage.text[:500]}"  # type: ignore[attr-defined]
 
     passages = retrieve_spoiler_safe_passages(
         db,
@@ -451,7 +531,7 @@ def chat_with_book(
 
     # 7. Load safe recent conversation context (filtering out later-position messages).
     book_language = _effective_book_language(book)
-    response_language = _resolve_response_language(db, book, payload.language_code)
+    response_language = _resolve_response_language(db, book, requested_language)
 
     conversation = db.scalar(
         select(ChatConversation).where(ChatConversation.book_id == book_id)
@@ -480,7 +560,7 @@ def chat_with_book(
     llm_started_at = time.perf_counter()
     try:
         answer = sarvam_client.generate_chat_answer(
-            question=payload.question,
+            question=question,
             title=book.title,
             author=book.author,
             passages=[
@@ -490,13 +570,16 @@ def chat_with_book(
             is_completed=is_completed,
             response_language=response_language,
             book_language=book_language,
-            selected_passage=payload.passage.text if payload.passage else None,
-            passage_action=payload.passage.action if payload.passage else None,
+            selected_passage=passage.text if passage else None,  # type: ignore[attr-defined]
+            passage_action=passage.action if passage else None,  # type: ignore[attr-defined]
+            mode=mode,
+            max_tokens_override=settings.voice_chat_max_tokens if mode == "voice" else None,
         )
     except SarvamServiceError as exc:
         logger.warning(
-            "Book chat LLM failed (book_id=%s, status=%d, llm_ms=%d, total_ms=%d)",
+            "Book chat LLM failed (book_id=%s, mode=%s, status=%d, llm_ms=%d, total_ms=%d)",
             book_id,
+            mode,
             exc.status_code,
             int(round((time.perf_counter() - llm_started_at) * 1000)),
             int(round((time.perf_counter() - started_at) * 1000)),
@@ -516,27 +599,36 @@ def chat_with_book(
     ]
     sources_json = json.dumps([s.model_dump() for s in sources], ensure_ascii=False)
 
-    # 9. Persist both messages with exact boundary metadata.
+    # 9. Persist both messages atomically with exact boundary metadata.
     boundary_spine = boundary.spine_index if boundary is not None else None
     boundary_char = boundary.char_offset if boundary is not None else None
     boundary_chapter = (
         boundary.chapter_href if boundary is not None else progress.chapter_href
     )
 
-    message_type = "passage_question" if payload.passage is not None else "chat"
-    user_metadata_json: str | None = None
-    if payload.passage is not None:
-        user_metadata_json = json.dumps(
-            {
-                "passage": {
-                    "text": payload.passage.text,
-                    "action": payload.passage.action,
-                    "chapter_href": payload.passage.chapter_href or boundary_chapter,
-                    "cfi": payload.passage.cfi or progress.cfi,
-                }
-            },
-            ensure_ascii=False,
-        )
+    message_type = "passage_question" if passage is not None else "chat"
+    user_meta: dict[str, object] = {}
+    assistant_meta: dict[str, object] = {}
+    if passage is not None:
+        user_meta["passage"] = {
+            "text": passage.text,  # type: ignore[attr-defined]
+            "action": passage.action,  # type: ignore[attr-defined]
+            "chapter_href": passage.chapter_href or boundary_chapter,  # type: ignore[attr-defined]
+            "cfi": passage.cfi or progress.cfi,  # type: ignore[attr-defined]
+        }
+    if mode == "voice":
+        user_meta["input_mode"] = "voice"
+        assistant_meta["input_mode"] = "voice"
+        if voice_session_id and turn_id:
+            user_meta["voice_session_id"] = voice_session_id
+            user_meta["turn_id"] = turn_id
+            assistant_meta["voice_session_id"] = voice_session_id
+            assistant_meta["turn_id"] = turn_id
+
+    user_metadata_json = json.dumps(user_meta, ensure_ascii=False) if user_meta else None
+    assistant_metadata_json = (
+        json.dumps(assistant_meta, ensure_ascii=False) if assistant_meta else None
+    )
 
     try:
         if conversation is None:
@@ -554,7 +646,7 @@ def chat_with_book(
             role="user",
             message_type=message_type,
             language_code=response_language,
-            content=payload.question,
+            content=question,
             metadata_json=user_metadata_json,
             sources_json=None,
             boundary_cfi=progress.cfi,
@@ -571,7 +663,7 @@ def chat_with_book(
             message_type=message_type,
             language_code=response_language,
             content=answer,
-            metadata_json=None,
+            metadata_json=assistant_metadata_json,
             sources_json=sources_json,
             boundary_cfi=progress.cfi,
             boundary_spine_index=boundary_spine,
@@ -598,9 +690,10 @@ def chat_with_book(
         index_row.retrieval_mode if index_row is not None else RETRIEVAL_MODE_LEXICAL
     )
     logger.info(
-        "Book chat complete (book_id=%s, completed=%s, type=%s, lang=%s, retrieval_mode=%s, "
-        "passages_used=%d, history_used=%d, llm_ms=%d, total_ms=%d)",
+        "Book chat complete (book_id=%s, mode=%s, completed=%s, type=%s, lang=%s, "
+        "retrieval_mode=%s, passages_used=%d, history_used=%d, llm_ms=%d, total_ms=%d)",
         book_id,
+        mode,
         is_completed,
         message_type,
         response_language,
@@ -618,17 +711,46 @@ def chat_with_book(
         update={"boundary_chapter_href": boundary_chapter}
     )
 
-    return ChatResponse(
-        book_id=book_id,
-        conversation_id=conversation.id,
-        user_message=user_resp,
-        assistant_message=assistant_resp,
-        is_completed=is_completed,
-        boundary_cfi=progress.cfi,
-        boundary_chapter_href=boundary_chapter,
-        boundary_progress_percent=progress.progress_percent,
-        response_language=response_language,
-        retrieval_mode=retrieval_mode,
-        passages_used=len(passages),
-        history_messages_used=len(safe_history),
+    return (
+        ChatResponse(
+            book_id=book_id,
+            conversation_id=conversation.id,
+            user_message=user_resp,
+            assistant_message=assistant_resp,
+            is_completed=is_completed,
+            boundary_cfi=progress.cfi,
+            boundary_chapter_href=boundary_chapter,
+            boundary_progress_percent=progress.progress_percent,
+            response_language=response_language,
+            retrieval_mode=retrieval_mode,
+            passages_used=len(passages),
+            history_messages_used=len(safe_history),
+        ),
+        False,
     )
+
+
+@router.post("/{book_id}/chat", response_model=ChatResponse)
+def chat_with_book(
+    book_id: UUID,
+    payload: ChatRequest,
+    current_user: AuthenticatedUser | None = Depends(require_auth_when_enabled),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage_backend),
+    sarvam_client: SarvamClient = Depends(get_sarvam_client),
+) -> ChatResponse:
+    """Answer a reader's question strictly within their persisted reading position."""
+    book = _get_book_or_404(db, book_id, current_user)
+    response, _ = execute_book_chat_turn(
+        db=db,
+        book=book,
+        question=payload.question,
+        settings=settings,
+        storage=storage,
+        sarvam_client=sarvam_client,
+        requested_language=payload.language_code,
+        passage=payload.passage,
+        mode="text",
+    )
+    return response

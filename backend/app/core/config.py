@@ -73,6 +73,16 @@ class Settings(BaseSettings):
     chat_max_history_messages: int = 8
     chat_max_question_chars: int = 2000
     chat_max_tokens: int = 2048
+    livekit_url: str | None = None
+    livekit_api_key: str | None = None
+    livekit_api_secret: str | None = None
+    livekit_agent_name: str = "inkwhisper-companion"
+    voice_session_signing_secret: str | None = None
+    voice_session_ttl_seconds: int = 1800
+    voice_token_ttl_seconds: int = 600
+    voice_idle_timeout_seconds: int = 180
+    voice_chat_max_tokens: int = 450
+    voice_turn_max_chars: int = 1500
 
     @property
     def storage_path(self) -> Path:
@@ -140,6 +150,11 @@ class Settings(BaseSettings):
         "chat_max_history_messages",
         "chat_max_question_chars",
         "chat_max_tokens",
+        "voice_session_ttl_seconds",
+        "voice_token_ttl_seconds",
+        "voice_idle_timeout_seconds",
+        "voice_chat_max_tokens",
+        "voice_turn_max_chars",
     )
     @classmethod
     def validate_positive_recap_limits(cls, value: int) -> int:

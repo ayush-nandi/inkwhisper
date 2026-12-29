@@ -255,3 +255,25 @@ export function IconTrash({ size = 15, className }: IconProps) {
     </svg>
   )
 }
+
+export function IconMic({ size = 15, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <rect x="9" y="3.5" width="6" height="11" rx="3" />
+      <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0" />
+      <path d="M12 18v2.5M9 20.5h6" />
+    </svg>
+  )
+}
+
+export function IconMicOff({ size = 15, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <path d="M4 4l16 16" />
+      <path d="M9 9.5v2a3 3 0 0 0 5.1 2.1" />
+      <path d="M15 9.5V6.5a3 3 0 0 0-5.8-1" />
+      <path d="M5.5 11.5a6.5 6.5 0 0 0 10.6 5" />
+      <path d="M12 18v2.5M9 20.5h6" />
+    </svg>
+  )
+}

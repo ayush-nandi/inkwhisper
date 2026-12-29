@@ -21,9 +21,10 @@ import {
   type SupportedLanguage,
 } from '../services/books'
 import { getLanguageBadge } from '../lib/languages'
-import { IconBookmark, IconBookOpen, IconHeadphones, IconX } from './Icons'
+import { IconBookmark, IconBookOpen, IconHeadphones, IconMic, IconX } from './Icons'
 import { LanguageSelector } from './LanguageSelector'
 import { RecapAudioPlayer } from './RecapAudioPlayer'
+import { VoiceModePanel } from './VoiceModePanel'
 import './BookChatDrawer.css'
 
 const STARTER_QUESTIONS = [
@@ -196,6 +197,7 @@ export function BookChatDrawer({
   const [clearing, setClearing] = useState(false)
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [cardAudio, setCardAudio] = useState<Record<string, CardAudioState>>({})
+  const [voiceOpen, setVoiceOpen] = useState(false)
 
   const sendingRef = useRef(false)
   const sendAbortRef = useRef<AbortController | null>(null)
@@ -948,6 +950,17 @@ export function BookChatDrawer({
             </span>
           </button>
         </div>
+        <button
+          type="button"
+          className={`reader-btn companion-tool-btn companion-voice-btn ${voiceOpen ? 'is-active' : ''}`}
+          onClick={() => setVoiceOpen((prev) => !prev)}
+          disabled={!isReadyToRead}
+          aria-pressed={voiceOpen}
+          title="Start hands-free voice conversation with Book Companion"
+        >
+          <IconMic size={14} />
+          <span>{voiceOpen ? 'Hide Live Voice' : 'Live Voice'}</span>
+        </button>
         {!effectiveCompleted && (
           <p className="companion-lock-note">
             Full-book recap unlocks after you finish this book.
@@ -960,6 +973,22 @@ export function BookChatDrawer({
           </Link>
         )}
       </div>
+
+      {voiceOpen && (
+        <VoiceModePanel
+          bookId={bookId}
+          isReadyToRead={isReadyToRead}
+          responseLanguageLabel={getLanguageBadge(responseLanguage, languages)}
+          onSaveProgressBeforeVoice={onSaveProgressBeforeChat}
+          onTurnCompleted={() => {
+            void reloadHistoryQuietly()
+          }}
+          onClose={() => {
+            setVoiceOpen(false)
+            void reloadHistoryQuietly()
+          }}
+        />
+      )}
 
       {confirmClear && (
         <div

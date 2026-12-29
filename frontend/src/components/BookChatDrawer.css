@@ -153,6 +153,17 @@
   gap: 6px;
 }
 
+.companion-voice-btn {
+  width: 100%;
+  border-color: var(--r-border-strong, var(--rule-strong));
+}
+
+.companion-voice-btn.is-active {
+  border-color: var(--r-accent, var(--accent));
+  background: var(--r-accent-soft, var(--accent-soft));
+  color: var(--r-accent, var(--accent));
+}
+
 .companion-lock-note {
   margin: 0;
   font-family: var(--font-mono);
