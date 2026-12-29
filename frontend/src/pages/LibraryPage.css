@@ -315,6 +315,25 @@
   flex-shrink: 0;
 }
 
+.lib-upload-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.lib-upload-hint {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.lib-empty-formats {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
 .lib-count-meta {
   font-family: var(--font-mono);
   font-size: 0.78rem;

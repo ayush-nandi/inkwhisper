@@ -373,7 +373,7 @@ export function LibraryPage() {
         setUploadError('Please log in before uploading a book.')
       } else {
         const message =
-          error instanceof Error ? error.message : 'Failed to upload EPUB.'
+          error instanceof Error ? error.message : 'Failed to upload book.'
         setUploadError(message)
       }
     } finally {
@@ -554,8 +554,8 @@ export function LibraryPage() {
       {isDraggingFile && (
         <div className="lib-drop-overlay" aria-live="polite">
           <IconUpload size={32} />
-          <p>Drop your EPUB to add it</p>
-          <span>Accepts .epub files</span>
+          <p>Drop your book to add it</p>
+          <span>Accepts .epub and .pdf files</span>
         </div>
       )}
 
@@ -580,8 +580,8 @@ export function LibraryPage() {
             <button
               type="button"
               className="lib-rail-btn"
-              aria-label="Upload EPUB"
-              title="Upload EPUB"
+              aria-label="Upload book (EPUB and PDF supported)"
+              title="Upload book · EPUB and PDF supported"
               onClick={handleOpenUpload}
               disabled={isUploading}
             >
@@ -650,7 +650,8 @@ export function LibraryPage() {
             className="btn btn--primary btn--sm"
             onClick={handleOpenUpload}
             disabled={isUploading}
-            aria-label="Upload EPUB"
+            aria-label="Upload book (EPUB and PDF supported)"
+            title="EPUB and PDF supported"
           >
             {isUploading ? (
               <span className="spinner" aria-hidden="true" />
@@ -658,7 +659,7 @@ export function LibraryPage() {
               <IconUpload size={15} />
             )}
             <span className="lib-mobile-upload-label">
-              {isUploading ? 'Uploading…' : 'Upload'}
+              {isUploading ? 'Uploading…' : 'Upload Book'}
             </span>
           </button>
 
@@ -733,19 +734,25 @@ export function LibraryPage() {
                 {countLabel}
               </span>
             )}
-            <button
-              type="button"
-              className="btn btn--primary"
-              onClick={handleOpenUpload}
-              disabled={isUploading}
-            >
-              {isUploading ? (
-                <span className="spinner" aria-hidden="true" />
-              ) : (
-                <IconUpload size={16} />
-              )}
-              <span>{isUploading ? 'Uploading…' : 'Upload EPUB'}</span>
-            </button>
+            <div className="lib-upload-control">
+              <span className="lib-upload-hint" aria-hidden="true">
+                EPUB &amp; PDF supported
+              </span>
+              <button
+                type="button"
+                className="btn btn--primary"
+                onClick={handleOpenUpload}
+                disabled={isUploading}
+                title="EPUB and PDF supported"
+              >
+                {isUploading ? (
+                  <span className="spinner" aria-hidden="true" />
+                ) : (
+                  <IconUpload size={16} />
+                )}
+                <span>{isUploading ? 'Uploading…' : 'Upload Book'}</span>
+              </button>
+            </div>
           </div>
         </header>
 
@@ -759,7 +766,7 @@ export function LibraryPage() {
                     <span className="spinner" aria-hidden="true" />
                     <span>
                       Uploading{' '}
-                      <strong>{uploadingName ?? 'your EPUB'}</strong> to your
+                      <strong>{uploadingName ?? 'your book'}</strong> to your
                       library…
                     </span>
                   </div>
@@ -867,7 +874,7 @@ export function LibraryPage() {
 
               <article className="continue-card">
                 <Link
-                  to={`/reader/${continueEntry.book.id}`}
+                  to={getBookReaderPath(continueEntry.book)}
                   className="continue-cover-link"
                   aria-label={`Open ${continueEntry.book.title}`}
                 >
@@ -1020,19 +1027,23 @@ export function LibraryPage() {
               </div>
               <h2 id="empty-shelf-title">Your shelf is empty</h2>
               <p>
-                Upload an EPUB file — or drop one anywhere on this page — to
-                start reading with saved progress, recaps, and book chat.
+                Upload an EPUB or PDF file — or drop one anywhere on this page —
+                to start reading with saved progress, recaps, and book chat.
               </p>
+              <span className="lib-empty-formats">
+                EPUB and text-based PDF supported
+              </span>
               <div className="lib-state-actions">
                 <button
                   type="button"
                   className="btn btn--primary btn--lg"
                   onClick={handleOpenUpload}
                   disabled={isUploading}
+                  title="EPUB and PDF supported"
                 >
                   <IconUpload size={16} />
                   <span>
-                    {isUploading ? 'Uploading…' : 'Upload your first EPUB'}
+                    {isUploading ? 'Uploading…' : 'Upload your first book'}
                   </span>
                 </button>
               </div>

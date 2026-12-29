@@ -137,8 +137,9 @@ export function LandingPage() {
                 Your books deserve more than just reading.
               </h1>
               <p className="hero-lead">
-                Read, understand, revisit and experience your books with an
-                intelligent reading companion.
+                Read EPUB and PDF books in one place &mdash; understand,
+                revisit, and experience your books with an intelligent reading
+                companion.
               </p>
               <div className="hero-actions">
                 <Link to="/signup" className="btn btn--primary btn--lg">
@@ -158,7 +159,7 @@ export function LandingPage() {
               <div className="hero-stage">
                 <div className="stage-rule-top" aria-hidden="true">
                   <span>SPECIMEN</span>
-                  <span>EPUB &middot; CH. 04</span>
+                  <span>EPUB &amp; PDF &middot; CH. 04</span>
                 </div>
 
                 <div className="specimen-book" aria-hidden="true">
@@ -249,21 +250,33 @@ export function LandingPage() {
           <div className="wrap reading-grid">
             <div className="reading-copy">
               <h2 id="reading-heading" className="section-title">
-                A calm place built for long reading sessions.
+                Read EPUB and PDF books in one place.
               </h2>
               <p className="section-note reading-lead">
-                Keep every EPUB in one private library and pick up on the exact
-                page where you closed the cover.
+                Keep both formats in one private library. Reflow EPUB chapters
+                or read PDFs in their original page layout &mdash; and pick up
+                right where you stopped.
               </p>
 
               <ul className="reading-features">
                 <li>
                   <IconBookOpen size={17} />
                   <div>
-                    <strong>Personal EPUB library</strong>
+                    <strong>Personal EPUB &amp; PDF library</strong>
                     <span>
-                      Upload books from your device with automatic cover art,
-                      clean typographic fallbacks, and instant search.
+                      Upload EPUB or PDF files from your device with metadata,
+                      cover art when available, and instant search.
+                    </span>
+                  </div>
+                </li>
+                <li>
+                  <IconList size={17} />
+                  <div>
+                    <strong>Native PDF reading</strong>
+                    <span>
+                      Original PDF page layout is preserved with PDF.js &mdash;
+                      never converted to EPUB &mdash; with page navigation,
+                      zoom, and fit-to-width.
                     </span>
                   </div>
                 </li>
@@ -272,18 +285,9 @@ export function LandingPage() {
                   <div>
                     <strong>Saved reading progress</strong>
                     <span>
-                      Your exact page position persists across refreshes and
-                      sessions so you always resume right in place.
-                    </span>
-                  </div>
-                </li>
-                <li>
-                  <IconList size={17} />
-                  <div>
-                    <strong>Contents and chapter navigation</strong>
-                    <span>
-                      Move through nested tables of contents with the current
-                      chapter highlighted as you read.
+                      Your exact EPUB position or PDF page persists across
+                      refreshes and sessions so you always resume right in
+                      place.
                     </span>
                   </div>
                 </li>
@@ -292,8 +296,9 @@ export function LandingPage() {
                   <div>
                     <strong>Paper and Night themes</strong>
                     <span>
-                      Switch cleanly between warm ivory paper and deep charcoal
-                      night reading, with adjustable text size.
+                      Read in warm ivory paper or deep charcoal night mode.
+                      EPUBs reflow cleanly with adjustable text size; PDFs keep
+                      their original page colors.
                     </span>
                   </div>
                 </li>
@@ -362,6 +367,40 @@ export function LandingPage() {
               </p>
             </div>
           </div>
+
+          <div className="wrap">
+            <div
+              className="format-comparison"
+              aria-label="Comparison of EPUB and PDF reading modes"
+            >
+              <div className="format-col">
+                <span className="format-col-tag">EPUB</span>
+                <h3 className="format-col-title">Reflowable reading</h3>
+                <ul className="format-col-list">
+                  <li>Adjustable text size and comfortable line measure</li>
+                  <li>Paper and Night themes applied across chapter text</li>
+                  <li>Nested table of contents and saved reading location</li>
+                </ul>
+              </div>
+
+              <div className="format-col">
+                <span className="format-col-tag">PDF</span>
+                <h3 className="format-col-title">Original page layout</h3>
+                <ul className="format-col-list">
+                  <li>Native PDF.js rendering &mdash; not converted to EPUB</li>
+                  <li>Page navigation, jump-to-page, zoom, and fit-to-width</li>
+                  <li>Saved last-read page with original document colors</li>
+                </ul>
+              </div>
+
+              <p className="format-shared-note">
+                Both formats connect to the same Book Companion, text and voice
+                recaps, and Podcast Studio. PDF AI features work with
+                extractable text (OCR for scanned or image-only PDFs is not
+                supported yet).
+              </p>
+            </div>
+          </div>
         </section>
 
         {/* 3 & 4. AI Book Companion & Intelligent Recaps */}
@@ -378,7 +417,8 @@ export function LandingPage() {
               <p className="companion-lead">
                 Ask about characters, relationships, and themes &mdash; or
                 generate spoiler-aware text and voice recaps anchored strictly
-                to the pages you have read.
+                to the pages you have read. Works across EPUBs and supported
+                text-based PDFs (extractable text required).
               </p>
 
               <div
@@ -579,9 +619,9 @@ export function LandingPage() {
               </ul>
 
               <p className="podcast-unlock-note">
-                Podcast Studio unlocks automatically after you finish a book
-                (100% reading progress), so hosts can discuss every twist and
-                the ending freely.
+                Podcast Studio unlocks automatically after you finish an EPUB or
+                text-based PDF (100% reading progress), so hosts can discuss
+                every twist and the ending freely.
               </p>
             </div>
 
@@ -687,9 +727,9 @@ export function LandingPage() {
               </h2>
               <p className="companion-lead">
                 InkWhisper detects a book&rsquo;s language without ever altering
-                the original EPUB. Choose your preferred language independently
-                for chat, passage explanations and translations, recaps, voice
-                recaps, and two-host podcasts.
+                the original EPUB or PDF. Choose your preferred language
+                independently for chat, passage explanations and translations,
+                recaps, voice recaps, and two-host podcasts.
               </p>
             </div>
 
@@ -717,7 +757,7 @@ export function LandingPage() {
                 How it works
               </h2>
               <p className="section-note">
-                Three calm steps from uploading an EPUB to revisiting the whole
+                Three calm steps from uploading a book to revisiting the whole
                 story.
               </p>
             </div>
@@ -727,10 +767,11 @@ export function LandingPage() {
                 <span className="how-index" aria-hidden="true">
                   01
                 </span>
-                <h3 className="how-step-title">Upload an EPUB</h3>
+                <h3 className="how-step-title">Upload a book</h3>
                 <p className="how-step-copy">
-                  Add EPUB files to your personal library. Covers, metadata, and
-                  language detection are handled automatically when available.
+                  Add EPUB or PDF files to your personal library. Metadata,
+                  covers when available, and language detection are handled
+                  automatically.
                 </p>
               </li>
 
@@ -740,8 +781,9 @@ export function LandingPage() {
                 </span>
                 <h3 className="how-step-title">Read and resume</h3>
                 <p className="how-step-copy">
-                  Settle into a distraction-free reader with Paper and Night
-                  themes, table of contents navigation, and saved progress.
+                  Read reflowable EPUBs with Paper and Night themes or
+                  native-layout PDFs with page navigation, zoom, and saved
+                  progress.
                 </p>
               </li>
 
@@ -795,8 +837,8 @@ export function LandingPage() {
               <span>InkWhisper</span>
             </Link>
             <p className="landing-footer-note">
-              Personal EPUB reading companion with saved progress, recaps, book
-              chat, and two-host audio podcasts.
+              Personal EPUB and PDF reading companion with saved progress,
+              recaps, book chat, and two-host audio podcasts.
             </p>
           </div>
           <div className="landing-footer-links">

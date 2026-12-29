@@ -130,7 +130,7 @@ export function SignupPage() {
           <div className="auth-header">
             <h1>Create your account</h1>
             <p className="auth-subtitle">
-              Set up your private EPUB reading library.
+              Set up your private EPUB and PDF reading library.
             </p>
           </div>
 
